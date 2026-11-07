@@ -4,7 +4,7 @@ version = "0.6.0"
 description = "Stable UI identity shared by HRRR and its native acceptance stories"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/hrrr"
+repository = "https://github.com/forever-and-ever/hrrr"
 rust-version = "1.98.1"
 
 [dependencies]

@@ -24,12 +24,12 @@ hrrr
 ```
 
 macOS uses the universal
-[DMG](https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/hrrr/releases/latest/download/hrrr-macos-universal.dmg).
+[DMG](https://github.com/forever-and-ever/hrrr/releases/latest/download/hrrr-macos-universal.dmg).
 Drag HRRR into Applications. The image is not yet signed or notarized; macOS
 therefore requires the standard manual override for an unidentified developer.
 
 Windows uses the per-user
-[installer](https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/hrrr/releases/latest/download/hrrr-windows-x86_64-setup.exe).
+[installer](https://github.com/forever-and-ever/hrrr/releases/latest/download/hrrr-windows-x86_64-setup.exe).
 It needs no administrator access and creates the normal Start Menu entry. The
 binary is not yet code-signed, so SmartScreen may require explicit approval.
 
