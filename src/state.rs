@@ -1,9 +1,11 @@
 use crate::{
+    cartograph::{camera_wire, default_camera, deserialize_pins},
     library::EntryName,
-    model::{LeadHour, MercatorPoint, Overlay, Product, RunId, RunSelection, Viewport},
+    model::{LeadHour, Overlay, Product, RunId, RunSelection},
     persist::{load_toml, save_toml},
 };
 use anyhow::{Result, bail};
+use eternalist_cartography::{Camera, World};
 use hrrr_contract::Panel;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
@@ -81,9 +83,14 @@ struct LegacySessionState {
     cycle_tether: CycleMode,
     run: Option<RunId>,
     lead: LeadHour,
-    viewport: Viewport,
-    #[serde(alias = "probes")]
-    pins: Vec<MercatorPoint>,
+    #[serde(with = "camera_wire", rename = "viewport")]
+    _viewport: Camera,
+    #[serde(
+        alias = "probes",
+        rename = "pins",
+        deserialize_with = "deserialize_pins"
+    )]
+    _pins: Vec<World>,
     active_view: Option<EntryName>,
     closed_folders: BTreeSet<String>,
 }
@@ -95,8 +102,8 @@ impl Default for LegacySessionState {
             cycle_tether: CycleMode::Latest,
             run: None,
             lead: LeadHour::ZERO,
-            viewport: Viewport::default(),
-            pins: Vec::new(),
+            _viewport: default_camera(),
+            _pins: Vec::new(),
             active_view: None,
             closed_folders: BTreeSet::new(),
         }
@@ -159,13 +166,7 @@ impl SessionState {
         })
     }
 
-    fn from_legacy(mut wire: LegacySessionState) -> Result<Self> {
-        wire.viewport.normalize();
-        let _legacy_pins = wire
-            .pins
-            .drain(..)
-            .filter_map(MercatorPoint::normalize)
-            .collect::<Vec<_>>();
+    fn from_legacy(wire: LegacySessionState) -> Result<Self> {
         let cycle = refine_cycle(wire.cycle_tether, wire.run)?;
         Ok(Self {
             overlay: wire.overlay,

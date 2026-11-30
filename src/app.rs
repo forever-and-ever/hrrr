@@ -1,20 +1,19 @@
 use crate::view::ViewSlot;
 use crate::{
     application_paths::{ApplicationPaths, InstanceGuard},
-    basemap::{self, Basemap, TileKey, VectorTile},
+    basemap_artifact,
     cache::Custodian,
+    cartograph::ENVELOPE,
     commands::{self, Edict},
     configuration::Configuration,
     library::EntryName,
     library_ui::{self, Action as ViewAction, EntryEdit, NameEdit, ShelfEdit},
     map,
     model::{
-        FieldGrid, ForecastRun, ForecastSystem, FrameKey, LeadHour, MercatorPoint, Product, RunId,
-        RunSelection, Viewport,
+        FieldGrid, ForecastRun, ForecastSystem, FrameKey, LeadHour, Product, RunId, RunSelection,
     },
     spec::{RangeRegime, Scale, ScaleAtlas, TemperatureSeason},
     state::SessionState,
-    vector_map::VectorPaint,
     view::{SavedView, ViewLibrary},
     wind_barb,
     worker::{Command, DemandId, Event, LoadDemand, LoadIntent, Worker},
@@ -34,13 +33,14 @@ use eternalist_apps::{
     responsiveness::DrainBudget,
     settings::{SettingSpec, SettingsFile, SettingsSheet},
 };
+use eternalist_cartography::{Basemap, Camera, Frame, Intaglio, ScaleBar, ScaleStyle, World};
 use hrrr_contract::{Panel, Target};
 
 mod canvas;
 
 use canvas::PinTug;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +48,6 @@ use std::{
 const STATE_SETTLE: Duration = Duration::from_millis(450);
 const SCALE_SETTLE: Duration = Duration::from_millis(180);
 const FRONTIER_POLL: Duration = Duration::from_mins(1);
-const TILE_RETRY_DELAY: Duration = Duration::from_secs(15);
 const EVENT_DRAIN: DrainBudget = DrainBudget::new(64, Duration::from_millis(3));
 const FIELD_CAPACITY: usize = 12;
 /// A tap this close to the transient probe clears it instead of moving it.
@@ -66,7 +65,6 @@ const DRAWER_ROSTER: [&str; Panel::ALL.len()] = {
     }
     roster
 };
-const VECTOR_CEILING: usize = 512 * 1_048_576;
 const CLOSE_TO_TRAY: SettingSpec = SettingSpec::new(
     "close_to_tray",
     "CLOSE TO TRAY",
@@ -215,29 +213,10 @@ const GUIDE_GROUPS: [GuideGroup; 5] = [
     VIEW_TOUCH_GROUP,
 ];
 
-#[derive(Clone, Copy)]
-enum TileRejection {
-    Absent,
-    RetryAt(Instant),
-}
-
-impl TileRejection {
-    fn blocks(self, now: Instant) -> bool {
-        match self {
-            Self::Absent => true,
-            Self::RetryAt(deadline) => now < deadline,
-        }
-    }
-
-    const fn resolves(self) -> bool {
-        matches!(self, Self::Absent)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct RangeScene {
     key: FrameKey,
-    viewport: Viewport,
+    viewport: Camera,
     extent: [f32; 2],
 }
 
@@ -308,13 +287,8 @@ impl<S: Copy + Eq> ScaleLatch<S> {
 }
 
 enum MapReversal {
-    Pins {
-        view: EntryName,
-        before: Vec<MercatorPoint>,
-    },
-    Probe {
-        before: Option<MercatorPoint>,
-    },
+    Pins { view: EntryName, before: Vec<World> },
+    Probe { before: Option<World> },
 }
 
 impl MapReversal {
@@ -325,7 +299,7 @@ impl MapReversal {
         }
     }
 
-    fn recoil(self, pins: &[MercatorPoint], probe: Option<MercatorPoint>) -> Option<MapRecoil> {
+    fn recoil(self, pins: &[World], probe: Option<World>) -> Option<MapRecoil> {
         match self {
             Self::Pins { before, .. } if before != pins => Some(MapRecoil::Pins(before)),
             Self::Probe { before } if before != probe => Some(MapRecoil::Probe(before)),
@@ -336,8 +310,8 @@ impl MapReversal {
 
 #[derive(Debug, PartialEq)]
 enum MapRecoil {
-    Pins(Vec<MercatorPoint>),
-    Probe(Option<MercatorPoint>),
+    Pins(Vec<World>),
+    Probe(Option<World>),
 }
 
 #[derive(Default)]
@@ -364,8 +338,8 @@ impl MapUndo {
     fn recoil(
         &mut self,
         view: &EntryName,
-        pins: &[MercatorPoint],
-        probe: Option<MercatorPoint>,
+        pins: &[World],
+        probe: Option<World>,
     ) -> Option<MapRecoil> {
         loop {
             let slot = self
@@ -411,7 +385,7 @@ impl RangeSurvey {
         &mut self,
         key: FrameKey,
         field: &FieldGrid,
-        viewport: Viewport,
+        viewport: Camera,
         rect: egui::Rect,
     ) -> Option<f32> {
         let scene = RangeScene {
@@ -421,7 +395,7 @@ impl RangeSurvey {
         };
         if self.scene != Some(scene) {
             self.scene = Some(scene);
-            self.peak = map::visible_peak(field, viewport, rect);
+            self.peak = map::visible_peak(field, Frame::new(viewport, rect));
         }
         self.peak
     }
@@ -493,8 +467,8 @@ pub struct WeatherApp {
     views: ViewLibrary,
     session_state: SessionState,
     active_view: EntryName,
-    viewport: Viewport,
-    pins: Vec<MercatorPoint>,
+    viewport: Camera,
+    pins: Vec<World>,
     run: Option<ForecastRun>,
     worker: Worker,
     basemap: Basemap,
@@ -509,13 +483,9 @@ pub struct WeatherApp {
     fields: FrameBank,
     displayed_field: Option<(FrameKey, Arc<FieldGrid>)>,
     prefetch: VecDeque<FrameKey>,
-    tiles: VectorBank,
-    presented_basemap: Arc<[Arc<VectorTile>]>,
-    tile_inflight: HashSet<TileKey>,
-    tile_rejections: HashMap<TileKey, TileRejection>,
     panels: PanelNavigator,
     guide: CommandGuide,
-    transient_probe: Option<MercatorPoint>,
+    transient_probe: Option<World>,
     pin_tug: Option<PinTug>,
     map_undo: MapUndo,
     view_name_entry: String,
@@ -525,12 +495,11 @@ pub struct WeatherApp {
     scales: ScaleAtlas,
     range_scale: ScaleLatch<RangeRegime>,
     range_survey: RangeSurvey,
-    scale_bar: map::ScaleBar,
+    scale_bar: ScaleBar,
     water: Surface,
     scribe: SettledScribe<DurableState>,
     dirty: DirtyState,
     status: String,
-    basemap_status: String,
     #[cfg(feature = "egui-test")]
     poise: crate::witness::Poise,
 }
@@ -576,7 +545,12 @@ impl WeatherApp {
             .map(|(run, product)| ForecastRun::forge(product.system(), run));
         session_state.active_view = Some(active_view.clone());
         let worker = Worker::spawn(ctx.clone(), &paths)?;
-        let basemap = Basemap::spawn(ctx.clone(), &paths)?;
+        let basemap = Basemap::raise(
+            ctx,
+            basemap_artifact::engine_supply(&paths, Capabilities::of(ctx))?,
+            Intaglio,
+            ENVELOPE,
+        )?;
         let custodian = Custodian::spawn(ctx.clone(), paths.cache_manager())?;
         #[cfg(feature = "egui-test")]
         let run_extents = witnessed_frontier(run).into_iter().collect();
@@ -641,10 +615,6 @@ impl WeatherApp {
             fields: FrameBank::new(FIELD_CAPACITY),
             displayed_field: None,
             prefetch: VecDeque::new(),
-            tiles: VectorBank::new(VECTOR_CEILING),
-            presented_basemap: Arc::from([]),
-            tile_inflight: HashSet::new(),
-            tile_rejections: HashMap::new(),
             panels: PanelNavigator::default(),
             guide: CommandGuide::default(),
             transient_probe: None,
@@ -657,12 +627,11 @@ impl WeatherApp {
             scales: ScaleAtlas::default(),
             range_scale: ScaleLatch::default(),
             range_survey: RangeSurvey::default(),
-            scale_bar: map::ScaleBar::default(),
+            scale_bar: ScaleBar::default(),
             water,
             scribe,
             dirty,
             status: "finding latest forecast…".to_owned(),
-            basemap_status: "OPENING MAP".to_owned(),
             #[cfg(feature = "egui-test")]
             poise: crate::witness::Poise::default(),
         };
@@ -840,8 +809,24 @@ impl WeatherApp {
         ui.add_space(3.0);
         let _source = ui.label(chrome::muted(format!(
             "FORECAST · NOAA\nMAP · {}",
-            self.basemap_status
+            self.basemap_status()
         )));
+    }
+
+    fn basemap_status(&self) -> String {
+        if let Some((key, message)) = self.basemap.tile_fault() {
+            if key.zoom > basemap_artifact::LOCAL_MAX_ZOOM {
+                format!("MAP DETAIL OFFLINE · {message}")
+            } else {
+                format!("MAP UNAVAILABLE · {message}")
+            }
+        } else if let Some(message) = self.basemap.fault() {
+            format!("MAP UNAVAILABLE · {message}")
+        } else if self.basemap.source_ready() {
+            "PROTOMAPS · © OPENSTREETMAP CONTRIBUTORS".to_owned()
+        } else {
+            "OPENING MAP".to_owned()
+        }
     }
 
     pub fn service_deadline(&self, _now: Instant) -> Option<Instant> {
@@ -851,23 +836,13 @@ impl WeatherApp {
             .into_iter()
             .chain(configuration)
             .chain(self.survey_deadline())
-            .chain(self.tile_rejections.values().filter_map(|rejection| {
-                if let TileRejection::RetryAt(deadline) = rejection {
-                    Some(*deadline)
-                } else {
-                    None
-                }
-            }))
+            .chain(self.basemap.service_deadline())
             .min()
     }
 
     pub fn service_deadline_reached(&mut self, now: Instant) -> bool {
         let mut changed = self.configuration.service_deadline_reached(now);
-        self.tile_rejections.retain(|_key, rejection| {
-            let expired = matches!(rejection, TileRejection::RetryAt(deadline) if *deadline <= now);
-            changed |= expired;
-            !expired
-        });
+        changed |= self.basemap.service_deadline_reached(now);
         if self
             .survey_deadline()
             .is_some_and(|deadline| deadline <= now)
@@ -1274,8 +1249,8 @@ impl WeatherApp {
                 .filter(|product| product.has_baseline())
                 .map(|_| self.session_state.base.get()),
             active_view: self.active_view.as_str().to_owned(),
-            pins: self.pins.iter().map(|pin| pin.world()).collect(),
-            transient_probe: self.transient_probe.map(MercatorPoint::world),
+            pins: self.pins.iter().map(|pin| pin.xy()).collect(),
+            transient_probe: self.transient_probe.map(World::xy),
             dragging_pin: self.pin_tug.map(|tug| tug.slot),
             guide_open: self.guide.is_open(),
             close_to_tray: self.configuration.live().close_minimizes,
@@ -1284,8 +1259,8 @@ impl WeatherApp {
                 fault: self.configuration.fault().is_some(),
             },
             viewport: crate::witness::Viewport {
-                center: self.viewport.center_mercator,
-                zoom: self.viewport.zoom,
+                center: self.viewport.center.xy(),
+                zoom: self.viewport.zoom.get(),
             },
             poise: self.poise,
             run: self.run.map(|run| crate::witness::Run {
@@ -1434,42 +1409,7 @@ impl WeatherApp {
                 }
             }
         }
-        while let Some(event) = drain.receive(&self.basemap.events) {
-            match event {
-                basemap::Event::Ready => {
-                    "PROTOMAPS · © OPENSTREETMAP CONTRIBUTORS".clone_into(&mut self.basemap_status);
-                }
-                basemap::Event::Loaded(tile) => {
-                    let key = tile.key;
-                    let _was_inflight = self.tile_inflight.remove(&key);
-                    let _rejection = self.tile_rejections.remove(&key);
-                    self.tiles.insert(tile);
-                }
-                basemap::Event::Missing(key) => {
-                    let _was_inflight = self.tile_inflight.remove(&key);
-                    let _prior = self.tile_rejections.insert(key, TileRejection::Absent);
-                }
-                basemap::Event::Fault { key, message } => {
-                    let detail = key.is_some_and(TileKey::is_detail);
-                    if let Some(key) = key {
-                        let _was_inflight = self.tile_inflight.remove(&key);
-                        let _prior = self.tile_rejections.insert(
-                            key,
-                            TileRejection::RetryAt(Instant::now() + TILE_RETRY_DELAY),
-                        );
-                    }
-                    self.basemap_status = if detail {
-                        format!("MAP DETAIL OFFLINE · {message}")
-                    } else {
-                        format!("MAP UNAVAILABLE · {message}")
-                    };
-                }
-            }
-        }
-        if !self.custodian.faults.is_empty()
-            || !self.worker.events.is_empty()
-            || !self.basemap.events.is_empty()
-        {
+        if !self.custodian.faults.is_empty() || !self.worker.events.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -2037,109 +1977,6 @@ impl WeatherApp {
         )
     }
 
-    fn demand_cover(&mut self, cover: &basemap::Cover) {
-        if let Some(fallback) = cover.strata.first() {
-            for &key in &fallback.keys {
-                self.demand_tile(key);
-            }
-        }
-        for stratum in &cover.strata {
-            if stratum.intent.demands() {
-                for &key in &stratum.keys {
-                    self.demand_tile(key);
-                }
-            }
-        }
-        for stratum in cover.strata.iter().rev() {
-            if stratum.intent == basemap::Intent::Retained {
-                for &key in &stratum.keys {
-                    self.demand_tile(key);
-                }
-            }
-        }
-    }
-
-    fn demand_tile(&mut self, key: TileKey) {
-        let rejected = match self.tile_rejections.get(&key).copied() {
-            Some(rejection) if rejection.blocks(Instant::now()) => true,
-            Some(_) => {
-                let _expired = self.tile_rejections.remove(&key);
-                false
-            }
-            None => false,
-        };
-        if !self.tiles.contains(key)
-            && !self.tile_inflight.contains(&key)
-            && !rejected
-            && self.basemap.request(key)
-        {
-            let _fresh = self.tile_inflight.insert(key);
-        }
-    }
-
-    fn paint_labels(&self, painter: &egui::Painter, map_rect: egui::Rect) {
-        let mut candidates = self
-            .presented_basemap
-            .iter()
-            .flat_map(|tile| tile.labels.iter())
-            .collect::<Vec<_>>();
-        candidates.sort_unstable_by_key(|label| label.rank);
-        let mut occupied = Vec::<egui::Rect>::new();
-        for label in candidates {
-            let maturity = basemap::apparition(self.viewport.zoom as f32, label.onset_zoom);
-            if maturity <= 0.01 {
-                continue;
-            }
-            let anchor = map::screen_at(self.viewport, map_rect, label.world);
-            let size = label.size * (0.88 + 0.12 * maturity);
-            let width = label.text.chars().count() as f32 * size * 0.58;
-            let footprint =
-                egui::Rect::from_center_size(anchor, egui::vec2(width.max(size), size * 1.25))
-                    .expand(2.0);
-            if !map_rect.contains_rect(footprint)
-                || occupied.iter().any(|prior| prior.intersects(footprint))
-            {
-                continue;
-            }
-            occupied.push(footprint);
-            if occupied.len() >= 180 {
-                break;
-            }
-            let font = chrome::spatial_font(painter.ctx(), size, egui::FontFamily::Proportional);
-            let halo = Color32::from_rgba_unmultiplied(
-                basemap::PAPER_SRGB[0],
-                basemap::PAPER_SRGB[1],
-                basemap::PAPER_SRGB[2],
-                (178.0 * maturity) as u8,
-            );
-            for offset in [
-                egui::vec2(-1.0, 0.0),
-                egui::vec2(1.0, 0.0),
-                egui::vec2(0.0, -1.0),
-                egui::vec2(0.0, 1.0),
-                egui::vec2(-0.7, -0.7),
-                egui::vec2(0.7, -0.7),
-                egui::vec2(-0.7, 0.7),
-                egui::vec2(0.7, 0.7),
-            ] {
-                let _halo = painter.text(
-                    anchor + offset,
-                    egui::Align2::CENTER_CENTER,
-                    label.text.as_ref(),
-                    font.clone(),
-                    halo,
-                );
-            }
-            let _label = painter.text(
-                anchor,
-                egui::Align2::CENTER_CENTER,
-                label.text.as_ref(),
-                font,
-                Color32::from_black_alpha((215.0 * maturity) as u8),
-            );
-        }
-    }
-
     fn active_field(&self) -> Option<(FrameKey, Arc<FieldGrid>)> {
         let key = self.active_key()?;
         self.fields.get(key).map(|field| (key, field.clone()))
@@ -2437,75 +2274,13 @@ impl FrameBank {
     }
 }
 
-struct VectorBank {
-    ceiling: usize,
-    bytes: usize,
-    epoch: u64,
-    tiles: HashMap<TileKey, VectorEntry>,
-}
-
-struct VectorEntry {
-    tile: Arc<VectorTile>,
-    bytes: usize,
-    touched: u64,
-}
-
-impl VectorBank {
-    fn new(ceiling: usize) -> Self {
-        Self {
-            ceiling,
-            bytes: 0,
-            epoch: 0,
-            tiles: HashMap::new(),
-        }
-    }
-
-    fn get(&mut self, key: TileKey) -> Option<&Arc<VectorTile>> {
-        self.epoch = self.epoch.saturating_add(1);
-        let entry = self.tiles.get_mut(&key)?;
-        entry.touched = self.epoch;
-        Some(&entry.tile)
-    }
-
-    fn contains(&self, key: TileKey) -> bool {
-        self.tiles.contains_key(&key)
-    }
-
-    fn insert(&mut self, tile: Arc<VectorTile>) {
-        let key = tile.key;
-        let bytes = tile.resident_bytes();
-        self.epoch = self.epoch.saturating_add(1);
-        let fresh = VectorEntry {
-            tile,
-            bytes,
-            touched: self.epoch,
-        };
-        if let Some(prior) = self.tiles.insert(key, fresh) {
-            self.bytes = self.bytes.saturating_sub(prior.bytes);
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        while self.bytes > self.ceiling && self.tiles.len() > 1 {
-            let victim = self
-                .tiles
-                .iter()
-                .min_by_key(|(_key, entry)| entry.touched)
-                .map(|(key, _entry)| *key);
-            let Some(victim) = victim else { break };
-            let Some(victim) = self.tiles.remove(&victim) else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(victim.bytes);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::Context as _;
 
-    fn point(x: f64) -> Result<MercatorPoint> {
-        MercatorPoint::forge([x, 0.5]).context("test map point")
+    fn point(x: f64) -> Result<World> {
+        World::new([x, 0.5]).context("test map point")
     }
 
     fn view(name: &str) -> Result<EntryName> {
@@ -2626,16 +2401,6 @@ mod tests {
         };
         let command = view_slot_command(&plain).map(|(slot, assign)| (slot.digit(), assign));
         assert_eq!(command, Some((7, false)));
-    }
-
-    #[test]
-    fn absent_tiles_are_final_while_faults_cool_down() {
-        let now = Instant::now();
-        assert!(TileRejection::Absent.blocks(now));
-        assert!(TileRejection::Absent.resolves());
-        assert!(TileRejection::RetryAt(now + TILE_RETRY_DELAY).blocks(now));
-        assert!(!TileRejection::RetryAt(now).resolves());
-        assert!(!TileRejection::RetryAt(now).blocks(now));
     }
 
     #[test]

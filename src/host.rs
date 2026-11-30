@@ -4,7 +4,6 @@ use crate::{
     basemap_artifact::{self, InstallPhase, InstallProgress, Supply},
     map::{MapGpu, Tier},
     tray::{Signal as TraySignal, Tray},
-    vector_map::VectorMapGpu,
     witness,
 };
 use anyhow::{Context as _, Result};
@@ -164,9 +163,12 @@ impl NativeApp for ForecastViewer {
         let _prior = renderer
             .callback_resources
             .insert(MapGpu::new(device, format, tier));
-        let _prior = renderer
-            .callback_resources
-            .insert(VectorMapGpu::new(device, format, tier));
+        eternalist_cartography::Basemap::install_gpu(
+            &mut renderer.callback_resources,
+            device,
+            format,
+            capabilities,
+        );
     }
 
     fn suspended(&mut self) {

@@ -163,17 +163,13 @@ impl Receipt {
         if self.source != expected {
             bail!("basemap provenance names an untrusted detail source");
         }
-        Ok(Some(DetailSource {
-            url: self.source,
-            generation,
-        }))
+        Ok(Some(DetailSource { url: self.source }))
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct DetailSource {
     pub url: String,
-    pub generation: String,
 }
 
 fn legacy_tool_version() -> String {
@@ -306,13 +302,44 @@ pub fn supply(paths: &ApplicationPaths, capabilities: Capabilities) -> Result<Su
     if !capabilities.configuration {
         return Ok(Supply::Origin(DetailSource {
             url: format!("{MAP_ORIGIN}/{ORIGIN_GENERATION}.pmtiles"),
-            generation: ORIGIN_GENERATION.to_owned(),
         }));
     }
     Ok(Supply::Artifact {
         archive: paths.basemap_path()?,
         detail: detail_source(paths)?,
     })
+}
+
+pub fn engine_supply(
+    paths: &ApplicationPaths,
+    capabilities: Capabilities,
+) -> Result<eternalist_cartography::Supply> {
+    use eternalist_cartography::{Archive, Origin, Region, SourceLevel, Supply as EngineSupply};
+
+    let [west, south, east, north] = BOUNDS;
+    let region = Region::new(west, south, east, north)?;
+    let origin = |source: DetailSource| {
+        Origin::at(
+            &source.url,
+            paths.cache_root().join("basemap"),
+            512 * 1_048_576,
+            MAX_ZOOM,
+        )
+        .map(|origin| origin.within(region))
+    };
+    match supply(paths, capabilities)? {
+        Supply::Origin(source) => Ok(EngineSupply::origin(origin(source)?)),
+        Supply::Artifact { archive, detail } => {
+            let archive = Archive::open(archive);
+            match detail {
+                Some(detail) => Ok(EngineSupply::layered(
+                    archive,
+                    origin(detail)?.above(SourceLevel::new(LOCAL_MAX_ZOOM)),
+                )),
+                None => Ok(EngineSupply::archive(archive)),
+            }
+        }
+    }
 }
 
 pub fn detail_source(paths: &ApplicationPaths) -> Result<Option<DetailSource>> {
@@ -723,7 +750,7 @@ mod tests {
         )
         .detail_source()?
         .context("lawful core omitted detail authority")?;
-        assert_eq!(source.generation, "20260809");
+        assert_eq!(source.url, "https://build.protomaps.com/20260809.pmtiles");
         assert!(
             receipt(
                 "../../09",

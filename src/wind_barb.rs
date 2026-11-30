@@ -1,10 +1,8 @@
 //! Stable, world-anchored wind barbs stamped through app-owned dies.
 
-use crate::{
-    map,
-    model::{FieldGrid, Viewport},
-};
+use crate::{map, model::FieldGrid};
 use brass_poolrooms::chrome::{ForgedMesh, ForgedVertex};
+use eternalist_cartography::{Frame, World};
 use std::f32::consts::TAU;
 
 mod baked {
@@ -44,11 +42,11 @@ impl Magnitude {
     }
 }
 
-pub fn paint(painter: &egui::Painter, field: &FieldGrid, view: Viewport, rect: egui::Rect) {
-    let Some((columns, rows)) = visible_grid(field, view, rect) else {
+pub fn paint(painter: &egui::Painter, field: &FieldGrid, frame: Frame) {
+    let Some((columns, rows)) = visible_grid(field, frame) else {
         return;
     };
-    let stride = stride(field, view, rect);
+    let stride = stride(field, frame);
     let [column_lo, column_hi] = columns;
     let [row_lo, row_hi] = rows;
     let mut mesh = egui::Mesh::default();
@@ -60,8 +58,8 @@ pub fn paint(painter: &egui::Painter, field: &FieldGrid, view: Viewport, rect: e
             else {
                 continue;
             };
-            let anchor = map::screen_at(view, rect, world_at_grid(field, i, j));
-            if !rect.contains(anchor) {
+            let anchor = frame.screen_at(world_at_grid(field, i, j));
+            if !frame.rect.contains(anchor) {
                 continue;
             }
             match Magnitude::from_metres_per_second(eastward.hypot(northward)) {
@@ -114,18 +112,14 @@ fn displaced(anchor: egui::Pos2, angle: f32, distance: f32) -> egui::Pos2 {
     anchor + egui::vec2(-distance * sin, distance * cos)
 }
 
-fn visible_grid(
-    field: &FieldGrid,
-    view: Viewport,
-    rect: egui::Rect,
-) -> Option<([u32; 2], [u32; 2])> {
+fn visible_grid(field: &FieldGrid, frame: Frame) -> Option<([u32; 2], [u32; 2])> {
     let cells = [
-        rect.left_top(),
-        rect.right_top(),
-        rect.left_bottom(),
-        rect.right_bottom(),
+        frame.rect.left_top(),
+        frame.rect.right_top(),
+        frame.rect.left_bottom(),
+        frame.rect.right_bottom(),
     ]
-    .map(|point| map::grid_at(field, map::world_at(view, rect, point)));
+    .map(|point| map::grid_at(field, frame.world_at_raw(point)));
     let bounds = |axis: usize, edge: f64| {
         let lo = cells
             .iter()
@@ -147,11 +141,11 @@ fn visible_grid(
     ))
 }
 
-fn stride(field: &FieldGrid, view: Viewport, rect: egui::Rect) -> u32 {
-    let [i, j] = map::grid_at(field, view.center_mercator);
-    let center = map::screen_at(view, rect, world_at_grid_fractional(field, i, j));
-    let east = map::screen_at(view, rect, world_at_grid_fractional(field, i + 1.0, j));
-    let north = map::screen_at(view, rect, world_at_grid_fractional(field, i, j + 1.0));
+fn stride(field: &FieldGrid, frame: Frame) -> u32 {
+    let [i, j] = map::grid_at(field, frame.camera.center.xy());
+    let center = frame.screen_at(world_at_grid_fractional(field, i, j));
+    let east = frame.screen_at(world_at_grid_fractional(field, i + 1.0, j));
+    let north = frame.screen_at(world_at_grid_fractional(field, i, j + 1.0));
     let cell = center
         .distance(east)
         .midpoint(center.distance(north))
@@ -165,15 +159,13 @@ fn lattice(lo: u32, hi: u32, stride: u32) -> impl Iterator<Item = u32> {
     (first..=hi).step_by(stride as usize)
 }
 
-fn world_at_grid(field: &FieldGrid, i: u32, j: u32) -> [f64; 2] {
+fn world_at_grid(field: &FieldGrid, i: u32, j: u32) -> World {
     world_at_grid_fractional(field, f64::from(i), f64::from(j))
 }
 
-fn world_at_grid_fractional(field: &FieldGrid, i: f64, j: f64) -> [f64; 2] {
+fn world_at_grid_fractional(field: &FieldGrid, i: f64, j: f64) -> World {
     let [longitude, latitude] = field.projection.lon_lat_at_grid(i, j);
-    let x = longitude.mul_add(1.0 / 360.0, 0.5);
-    let y = (1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5;
-    [x, y]
+    World::from_lon_lat(longitude, latitude).unwrap_or(World::EQUATOR)
 }
 
 #[cfg(test)]

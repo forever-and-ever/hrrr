@@ -1367,105 +1367,6 @@ pub(crate) enum VectorFrame {
     Grid,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Viewport {
-    /// Web Mercator world coordinates, each nominally in `0..=1`.
-    pub center_mercator: [f64; 2],
-    /// Fractional slippy-map zoom. Tiles may stop; the field does not.
-    pub zoom: f64,
-}
-
-impl Default for Viewport {
-    fn default() -> Self {
-        Self {
-            center_mercator: [0.229_166_666_666_666_67, 0.383_960_077_341_341_9],
-            zoom: 4.7,
-        }
-    }
-}
-
-impl Viewport {
-    pub const MIN_ZOOM: f64 = 1.0;
-    /// About two kilometres across 1,920 points at the default 38.5° latitude.
-    pub const MAX_ZOOM: f64 = 16.85;
-
-    pub fn normalize(&mut self) {
-        if !self.center_mercator.iter().all(|v| v.is_finite()) {
-            self.center_mercator = Self::default().center_mercator;
-        }
-        if !self.zoom.is_finite() {
-            self.zoom = Self::default().zoom;
-        }
-        self.center_mercator[0] = self.center_mercator[0].rem_euclid(1.0);
-        self.center_mercator[1] = self.center_mercator[1].clamp(0.0, 1.0);
-        self.zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct MercatorPoint([f64; 2]);
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PointWire {
-    Pair([f64; 2]),
-    NamedPin(NamedPinWire),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedPinWire {
-    world: [f64; 2],
-    #[serde(default)]
-    name: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for MercatorPoint {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let world = match PointWire::deserialize(deserializer)? {
-            PointWire::Pair(world) => world,
-            PointWire::NamedPin(pin) => {
-                let _discarded_name = pin.name;
-                pin.world
-            }
-        };
-        Self::forge(world).ok_or_else(|| serde::de::Error::custom("map coordinate is not finite"))
-    }
-}
-
-impl MercatorPoint {
-    pub fn forge(world: [f64; 2]) -> Option<Self> {
-        let mut world = world;
-        if !world.iter().all(|value| value.is_finite()) {
-            return None;
-        }
-        world[0] = world[0].rem_euclid(1.0);
-        world[1] = world[1].clamp(0.0, 1.0);
-        Some(Self(world))
-    }
-
-    pub const fn world(self) -> [f64; 2] {
-        self.0
-    }
-
-    pub fn shifted(self, delta: [f64; 2]) -> Self {
-        assert!(
-            delta.iter().all(|value| value.is_finite()),
-            "map displacement must be finite"
-        );
-        Self([
-            (self.0[0] + delta[0]).rem_euclid(1.0),
-            (self.0[1] + delta[1]).clamp(0.0, 1.0),
-        ])
-    }
-
-    pub fn normalize(self) -> Option<Self> {
-        Self::forge(self.0)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FieldGrid {
     pub values: Arc<[f32]>,
@@ -1654,11 +1555,6 @@ impl FieldGrid {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-
-    #[derive(Debug, Deserialize, Serialize)]
-    struct PinCase {
-        pins: Vec<MercatorPoint>,
-    }
 
     #[test]
     fn field_arsenal_is_bijective_across_layout_and_cache() {
@@ -1874,16 +1770,6 @@ mod tests {
     }
 
     #[test]
-    fn viewport_repels_corruption() {
-        let mut view = Viewport {
-            center_mercator: [f64::NAN, 4.0],
-            zoom: f64::INFINITY,
-        };
-        view.normalize();
-        assert_eq!(view, Viewport::default());
-    }
-
-    #[test]
     fn lambert_longitudes_cross_the_antimeridian_encoding() -> Result<()> {
         let grid = LambertGrid::forge(
             6_371_229.0,
@@ -1903,26 +1789,6 @@ mod tests {
         );
         assert!((0.0..1_799.0).contains(&west[0]));
         assert!((0.0..1_059.0).contains(&west[1]));
-        Ok(())
-    }
-
-    #[test]
-    fn pins_contract_legacy_coordinates_and_named_records() -> Result<()> {
-        let pair: PinCase = toml::from_str("pins = [[0.25, 0.4]]")?;
-        assert_eq!(pair.pins[0].world(), [0.25, 0.4]);
-
-        let named: PinCase = toml::from_str(
-            r#"
-            [[pins]]
-            world = [0.3, 0.6]
-            name = "western fire line"
-            "#,
-        )?;
-        assert_eq!(named.pins[0].world(), [0.3, 0.6]);
-
-        let encoded = toml::to_string(&PinCase { pins: named.pins })?;
-        assert!(encoded.contains("pins = [[0.3, 0.6]]"));
-        assert!(!encoded.contains("name"));
         Ok(())
     }
 }

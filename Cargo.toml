@@ -40,29 +40,20 @@ required-features = ["desktop-launcher"]
 anyhow = "1.0.104"
 atomic-write-file = "0.3.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-bytes = "1.12.1"
 crossbeam-channel = "0.5.16"
 brass_poolrooms = "0.16.0"
 egui = "=0.36.1"
-eternalist-apps = { version = "0.13.0", features = ["serde"] }
-fast-mvt = { version = "0.6.2", default-features = false, features = ["reader"] }
-geo-types = "0.7.20"
+eternalist-apps = { version = ">=0.14, <0.16", features = ["serde"] }
+eternalist-cartography = "0.1.0"
 grib = { version = "0.18.2", default-features = false }
 hrrr-contract = { path = "crates/hrrr-contract", version = "0.6.0", features = ["serde"] }
 jiff = "0.2.35"
-lyon_tessellation = "1.0.21"
-pmtiles = { version = "0.24.0", default-features = false, features = ["http-async", "mmap-async-tokio", "reqwest-rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
-tokio = { version = "1.53.1", features = ["net", "rt", "time"] }
 toml = "1.1.5"
 ureq = "3.4.0"
 
-[dev-dependencies]
-fast-mvt = { version = "0.6.2", default-features = false, features = ["reader", "writer"] }
-pmtiles = { version = "0.24.0", default-features = false, features = ["write"] }
-tiny_http = "0.12.0"
 
 [build-dependencies]
 brass_foundry = "0.15.0"

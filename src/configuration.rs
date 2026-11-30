@@ -67,11 +67,12 @@ impl Default for ConfigurationWire {
 mod tests {
     use super::*;
     use crate::{
+        cartograph::default_camera,
         library::EntryName,
-        model::{MercatorPoint, Viewport},
         view::{SavedView, ViewSlot},
     };
     use anyhow::Context as _;
+    use eternalist_cartography::{World, Zoom};
     use std::{
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
@@ -101,10 +102,9 @@ mod tests {
         let path = root.0.join("config.toml");
         let mut views = ViewLibrary::default();
         let view = views.saved.first_mut().context("default view")?;
-        view.viewport.zoom = 9.25;
+        view.viewport.zoom = Zoom::new(9.25).context("view zoom")?;
         view.slot = ViewSlot::forge(7);
-        view.pins
-            .push(MercatorPoint::forge([0.25, 0.4]).context("map pin")?);
+        view.pins.push(World::new([0.25, 0.4]).context("map pin")?);
         let legacy = toml::to_string(&ConfigurationWire {
             close_minimizes: false,
             font_scale: FontScale::Standard,
@@ -115,7 +115,7 @@ mod tests {
         let views = Configuration::migrate_legacy_views(&path)?.context("legacy views")?;
         let view = views.saved.first().context("restored view")?;
         assert_eq!(view.name.as_str(), "default");
-        assert_eq!(view.viewport.zoom, 9.25);
+        assert_eq!(view.viewport.zoom.get(), 9.25);
         assert_eq!(view.slot.map(ViewSlot::digit), Some(7));
         assert_eq!(view.pins.len(), 1);
 
@@ -133,7 +133,7 @@ mod tests {
         views.saved[0].slot = ViewSlot::forge(3);
         let mut second = SavedView::forge(
             EntryName::forge("second").context("second view name")?,
-            Viewport::default(),
+            default_camera(),
             Vec::new(),
         );
         second.slot = ViewSlot::forge(3);

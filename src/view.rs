@@ -1,9 +1,10 @@
 use crate::{
+    cartograph::{ENVELOPE, camera_wire, default_camera, deserialize_pins},
     library::{EntryName, Library, Named},
-    model::{MercatorPoint, Viewport},
     persist::{load_toml, save_toml},
 };
 use anyhow::Result;
+use eternalist_cartography::{Camera, World};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -56,36 +57,31 @@ pub struct SavedView {
     pub name: EntryName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<ViewSlot>,
-    pub viewport: Viewport,
-    #[serde(alias = "probes")]
-    pub pins: Vec<MercatorPoint>,
+    #[serde(with = "camera_wire")]
+    pub viewport: Camera,
+    #[serde(alias = "probes", deserialize_with = "deserialize_pins")]
+    pub pins: Vec<World>,
 }
 
 impl SavedView {
-    pub fn forge(name: EntryName, mut viewport: Viewport, pins: Vec<MercatorPoint>) -> Self {
-        viewport.normalize();
+    pub fn forge(name: EntryName, viewport: Camera, pins: Vec<World>) -> Self {
         Self {
             name,
             slot: None,
-            viewport,
+            viewport: viewport.constrain(ENVELOPE),
             pins,
         }
     }
 
     pub fn default_view() -> Self {
-        Self::forge(EntryName::default(), Viewport::default(), Vec::new())
+        Self::forge(EntryName::default(), default_camera(), Vec::new())
     }
 
     pub fn normalize(&mut self) {
-        self.viewport.normalize();
-        self.pins = self
-            .pins
-            .drain(..)
-            .filter_map(MercatorPoint::normalize)
-            .collect();
+        self.viewport = self.viewport.constrain(ENVELOPE);
     }
 
-    pub fn reframe(&mut self, viewport: Viewport, pins: Vec<MercatorPoint>) {
+    pub fn reframe(&mut self, viewport: Camera, pins: Vec<World>) {
         self.viewport = viewport;
         self.pins = pins;
         self.normalize();

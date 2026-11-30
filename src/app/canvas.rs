@@ -18,12 +18,12 @@ struct MapTouch {
 #[derive(Clone, Copy)]
 pub(super) struct PinTug {
     pub(super) slot: usize,
-    origin: MercatorPoint,
+    origin: World,
     world_points: f64,
 }
 
 impl PinTug {
-    fn reversal(self, present: &[MercatorPoint]) -> Option<Vec<MercatorPoint>> {
+    fn reversal(self, present: &[World]) -> Option<Vec<World>> {
         (present.get(self.slot).copied()? != self.origin).then(|| {
             let mut before = present.to_vec();
             before[self.slot] = self.origin;
@@ -111,65 +111,10 @@ impl WeatherApp {
         };
         let navigating = self.navigate(ui, &response, rect, pins.captured, touch);
         let painter = ui.painter_at(rect);
-        let _ground = painter.rect_filled(
-            rect,
-            0.0,
-            Color32::from_rgb(
-                basemap::PAPER_SRGB[0],
-                basemap::PAPER_SRGB[1],
-                basemap::PAPER_SRGB[2],
-            ),
-        );
-
-        let cover = basemap::cover(self.viewport, rect);
-        self.demand_cover(&cover);
-        let finest = cover.finest_ready(|key| {
-            self.tiles.contains(key)
-                || self
-                    .tile_rejections
-                    .get(&key)
-                    .is_some_and(|rejection| rejection.resolves())
-        });
-        #[cfg(feature = "egui-test")]
-        let basemap_painted =
-            finest.is_some_and(|stratum| stratum.intent == basemap::Intent::Required);
-        let coherent = finest.map(|stratum| stratum.keys.clone());
-        if let Some(keys) = coherent
-            && (keys.len() != self.presented_basemap.len()
-                || keys
-                    .iter()
-                    .zip(self.presented_basemap.iter())
-                    .any(|(key, tile)| *key != tile.key))
-        {
-            self.presented_basemap = keys
-                .into_iter()
-                .filter_map(|key| self.tiles.get(key).cloned())
-                .collect();
-        }
-        let bounds = map::world_bounds(self.viewport, rect).map(|v| v as f32);
-        if !self.presented_basemap.is_empty() {
-            let warm_basemap = cover
-                .strata
-                .iter()
-                .filter(|stratum| stratum.intent == basemap::Intent::Prefetch)
-                .flat_map(|stratum| &stratum.keys)
-                .filter_map(|key| self.tiles.get(*key).cloned())
-                .collect::<Arc<[_]>>();
-            let _basemap = painter.add(eternalist_apps::egui_wgpu::Callback::new_paint_callback(
-                rect,
-                VectorPaint {
-                    tiles: self.presented_basemap.clone(),
-                    center_world: self.viewport.center_mercator,
-                    world_points: map::world_pixels(self.viewport) as f32,
-                    viewport_points: [rect.width(), rect.height()],
-                    view_zoom: self.viewport.zoom as f32,
-                    apparition_span: basemap::APPARITION_SPAN,
-                    settled: !navigating,
-                    warm_tiles: warm_basemap,
-                    repaint: ui.ctx().clone(),
-                },
-            ));
-        }
+        let frame = Frame::new(self.viewport, rect);
+        let _plan = self.basemap.survey(frame, ui.ctx());
+        self.basemap.paint_paper(&painter, frame);
+        self.basemap.paint_base(&painter, frame);
 
         let painted_field = self.active_field().or_else(|| self.displayed_field.clone());
         let mut legend_scale = None;
@@ -205,25 +150,25 @@ impl WeatherApp {
                     key,
                     field: field.clone(),
                     scale,
-                    world_bounds: bounds,
+                    frame,
                 },
             ));
             if key.product == Product::Wind {
-                wind_barb::paint(&painter, &field, self.viewport, rect);
+                wind_barb::paint(&painter, &field, frame);
             }
         }
         #[cfg(feature = "egui-test")]
         {
             self.poise.navigating = navigating;
-            self.poise.painted = basemap_painted
+            self.poise.painted = self.basemap.painted()
                 && (self.session_state.overlay.active().is_none() || self.active_field().is_some())
                 && self.range_scale.latched();
         }
-        self.paint_labels(&painter, rect);
+        self.basemap.paint_lettering(&painter, frame);
         if let Some(scale) = legend_scale.as_ref() {
             Self::legend(&painter, rect, scale);
         }
-        self.scale_bar.paint(&painter, self.viewport, rect);
+        self.scale_bar.paint(&painter, frame, ScaleStyle::Outlined);
         let _edge = painter.rect_stroke(
             rect.shrink(0.5),
             0.0,
@@ -252,16 +197,15 @@ impl WeatherApp {
         touch: MapTouch,
     ) -> bool {
         let before = self.viewport;
-        let minimum_zoom = map::minimum_zoom(rect.height());
-        self.viewport.zoom = self.viewport.zoom.max(minimum_zoom);
+        let envelope = crate::cartograph::envelope(rect.height());
+        self.viewport = self.viewport.constrain(envelope);
         if let Some(gesture) = touch.gesture {
-            self.viewport = map::pinch_viewport(
-                self.viewport,
+            self.viewport = self.viewport.pinch(
                 rect,
                 gesture.center_pos,
                 gesture.translation_delta,
                 gesture.zoom_delta,
-                minimum_zoom,
+                envelope,
             );
             self.water.drag(rect, gesture.translation_delta.y);
         }
@@ -270,9 +214,7 @@ impl WeatherApp {
             && response.dragged_by(egui::PointerButton::Primary);
         if dragging {
             let delta = ui.input(|input| input.pointer.delta());
-            let scale = map::world_pixels(self.viewport);
-            self.viewport.center_mercator[0] -= f64::from(delta.x) / scale;
-            self.viewport.center_mercator[1] -= f64::from(delta.y) / scale;
+            self.viewport = self.viewport.pan(delta);
             self.water.drag(rect, delta.y);
         }
         let scroll = (!touch.quarantined).then(|| {
@@ -289,16 +231,8 @@ impl WeatherApp {
         if let Some((scroll, pointer)) =
             scroll.filter(|(scroll, _pointer)| scroll.abs() > f32::EPSILON)
         {
-            let anchor = map::world_at(self.viewport, rect, pointer);
-            self.viewport.zoom = (self.viewport.zoom + f64::from(scroll) * 0.008)
-                .clamp(minimum_zoom, Viewport::MAX_ZOOM);
-            let scale = map::world_pixels(self.viewport);
-            self.viewport.center_mercator = [
-                anchor[0] - f64::from(pointer.x - rect.center().x) / scale,
-                anchor[1] - f64::from(pointer.y - rect.center().y) / scale,
-            ];
+            self.viewport = self.viewport.wheel(rect, pointer, scroll, envelope);
         }
-        self.viewport.normalize();
         if self.viewport != before {
             self.sync_active_view();
         }
@@ -363,12 +297,12 @@ impl WeatherApp {
 
     fn tug_pins(&mut self, ui: &egui::Ui, map_rect: egui::Rect) -> PinGesture {
         let mut gesture = PinGesture::default();
-        let scale = map::world_pixels(self.viewport);
+        let scale = self.viewport.zoom.world_points();
         let mut moved = false;
         let mut seized_any = false;
         for slot in 0..self.pins.len() {
             let pin = self.pins[slot];
-            let anchor = map::screen_at(self.viewport, map_rect, pin.world());
+            let anchor = Frame::new(self.viewport, map_rect).screen_at(pin);
             let hardware = chrome::ForgePin::new(anchor).size(chrome::MechanismSize::Medium);
             let response = ui.interact(
                 hardware.grip(),
@@ -425,7 +359,9 @@ impl WeatherApp {
         if !persistent
             && self.capabilities.touch
             && self.transient_probe.is_some_and(|probe| {
-                map::screen_at(self.viewport, rect, probe.world()).distance(pointer)
+                Frame::new(self.viewport, rect)
+                    .screen_at(probe)
+                    .distance(pointer)
                     <= TRANSIENT_PROBE_REAP_RADIUS
             })
         {
@@ -433,9 +369,7 @@ impl WeatherApp {
             self.transient_probe = None;
             return;
         }
-        let Some(point) = MercatorPoint::forge(map::world_at(self.viewport, rect, pointer)) else {
-            return;
-        };
+        let point = Frame::new(self.viewport, rect).world_at(pointer);
         if persistent {
             self.remember_pins();
             self.pins.push(point);
@@ -452,7 +386,7 @@ impl WeatherApp {
             .iter()
             .enumerate()
             .map(|(slot, pin)| {
-                let anchor = map::screen_at(self.viewport, map_rect, (*pin).world());
+                let anchor = Frame::new(self.viewport, map_rect).screen_at(*pin);
                 (slot, anchor.distance_sq(pointer))
             })
             .filter(|(_, distance)| *distance <= 12.0_f32.powi(2))
@@ -483,7 +417,7 @@ impl WeatherApp {
         let mut victims = Vec::new();
         for slot in 0..self.pins.len() {
             let pin = self.pins[slot];
-            let anchor = map::screen_at(self.viewport, map_rect, pin.world());
+            let anchor = Frame::new(self.viewport, map_rect).screen_at(pin);
             if !map_rect.expand(8.0).contains(anchor) {
                 continue;
             }
@@ -505,7 +439,7 @@ impl WeatherApp {
         }
 
         if let Some(probe) = self.transient_probe {
-            let anchor = map::screen_at(self.viewport, map_rect, probe.world());
+            let anchor = Frame::new(self.viewport, map_rect).screen_at(probe);
             if map_rect.expand(8.0).contains(anchor) {
                 let _dot = painter.circle_filled(anchor, 3.25, Color32::from_rgb(45, 42, 37));
                 let _rim = painter.circle_stroke(
@@ -560,7 +494,7 @@ impl WeatherApp {
         ctx: &egui::Context,
         id: egui::Id,
         berth: PlaqueBerth,
-        point: MercatorPoint,
+        point: World,
         key: Option<FrameKey>,
         field: Option<&(FrameKey, Arc<FieldGrid>)>,
         pin: Option<usize>,
@@ -614,7 +548,7 @@ impl WeatherApp {
                                 "UPDATING…"
                             }));
                         }
-                        let [longitude, latitude] = map::lon_lat_at(point.world());
+                        let [longitude, latitude] = point.lon_lat();
                         let _position =
                             ui.label(chrome::muted(format!("{latitude:.4}°, {longitude:.4}°")));
                     });
@@ -701,9 +635,9 @@ impl WeatherApp {
         ink: Color32,
     ) {
         let paper = Color32::from_rgba_unmultiplied(
-            basemap::PAPER_SRGB[0],
-            basemap::PAPER_SRGB[1],
-            basemap::PAPER_SRGB[2],
+            Intaglio::PAPER[0],
+            Intaglio::PAPER[1],
+            Intaglio::PAPER[2],
             235,
         );
         for offset in [
@@ -741,8 +675,8 @@ fn click_shifted(input: &egui::InputState) -> bool {
         .unwrap_or(input.modifiers.shift)
 }
 
-fn sample_point(point: MercatorPoint, field: &FieldGrid) -> Option<f32> {
-    let [i, j] = map::grid_at(field, point.world()).map(f64::round);
+fn sample_point(point: World, field: &FieldGrid) -> Option<f32> {
+    let [i, j] = map::grid_at(field, point.xy()).map(f64::round);
     if !(0.0..f64::from(field.width)).contains(&i) || !(0.0..f64::from(field.height)).contains(&j) {
         return None;
     }
@@ -758,8 +692,8 @@ mod tests {
 
     #[test]
     fn pin_tug_forges_one_reversal_only_for_net_motion() -> Result<()> {
-        let origin = MercatorPoint::forge([0.2, 0.5]).context("tug origin")?;
-        let moved = MercatorPoint::forge([0.3, 0.5]).context("tug destination")?;
+        let origin = World::new([0.2, 0.5]).context("tug origin")?;
+        let moved = World::new([0.3, 0.5]).context("tug destination")?;
         let tug = PinTug {
             slot: 0,
             origin,
