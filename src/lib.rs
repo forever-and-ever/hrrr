@@ -20,7 +20,6 @@ mod persist;
 mod source;
 mod spec;
 mod state;
-mod tray;
 mod view;
 mod wind_barb;
 mod witness;

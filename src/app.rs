@@ -890,6 +890,7 @@ impl WeatherApp {
         self.dirty = DirtyState::default();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub fn close_to_tray_enabled(&self) -> bool {
         self.configuration.live().close_minimizes
     }
