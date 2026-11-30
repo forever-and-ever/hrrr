@@ -3,7 +3,6 @@ use crate::{
     application_paths::{ApplicationPaths, InstanceGuard, PRODUCT},
     basemap_artifact::{self, InstallPhase, InstallProgress, Supply},
     map::{MapGpu, Tier},
-    tray::{Signal as TraySignal, Tray},
     vector_map::VectorMapGpu,
     witness,
 };
@@ -13,6 +12,8 @@ use brass_poolrooms::{
     water::{Frame as WaterFrame, Surface, Wetness},
 };
 use crossbeam_channel::{Receiver, bounded};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use eternalist_apps::tray::{Signal, Tray, TrayImage, TraySpec};
 use eternalist_apps::{
     Capabilities, CloseDisposition, Ingress, LivingWait, NativeApp, NativeWake, ProductIdentity,
     WindowSpec,
@@ -32,12 +33,101 @@ pub fn run(ingress: Ingress, ctx: egui::Context) -> Result<()> {
     eternalist_apps::run_with(ingress, ctx, ForecastViewer::open)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct DesktopPresence {
+    tray: Option<Tray>,
+    requests: Arc<TrayRequests>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct TrayRequests {
+    reveal: AtomicBool,
+    quit: AtomicBool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl DesktopPresence {
+    fn raise(ctx: &egui::Context) -> Self {
+        let requests = Arc::new(TrayRequests::default());
+        let pending = Arc::clone(&requests);
+        let wake = NativeWake::from_context(ctx);
+        let tray = tray_image().and_then(|image| {
+            Tray::raise(
+                TraySpec {
+                    product: PRODUCT,
+                    image,
+                    reveal_label: "Open HRRR",
+                    #[cfg(target_os = "linux")]
+                    quit_label: "Quit HRRR",
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    quit_label: "Quit",
+                },
+                move |signal| {
+                    match signal {
+                        Signal::Reveal => pending.reveal.store(true, Ordering::Release),
+                        Signal::Quit => pending.quit.store(true, Ordering::Release),
+                    }
+                    let _woken = wake.wake();
+                },
+            )
+        });
+        let tray = match tray {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("could not raise HRRR tray icon: {error:#}");
+                None
+            }
+        };
+        Self { tray, requests }
+    }
+
+    fn available(&self) -> bool {
+        self.tray.as_ref().is_some_and(Tray::available)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tray_image() -> Result<TrayImage> {
+    let rgba = include_bytes!("../assets/hrrr-tray-x11.mask")
+        .iter()
+        .copied()
+        .filter(|pixel| *pixel != b'\n')
+        .map(|pixel| match pixel {
+            b'.' => Ok([0, 0, 0, 0]),
+            b'+' => Ok([0xe8, 0xdf, 0xc7, 0xff]),
+            b'*' => Ok([0xd0, 0x77, 0x4b, 0xff]),
+            invalid => anyhow::bail!("invalid HRRR tray mask pixel: {invalid}"),
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_flattened();
+    TrayImage::from_rgba(rgba, 24, 24)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn tray_image() -> Result<TrayImage> {
+    const SIDE: u32 = 32;
+    let mut rgba = vec![0_u8; (SIDE * SIDE * 4) as usize];
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let wave = [8_i32, 15, 22].into_iter().any(|axis| {
+                let bend = ((x as f32 * 0.55).sin() * 2.0).round() as i32;
+                (y as i32 - axis - bend).abs() <= 1 && (3..29).contains(&x)
+            });
+            let ember = (x as i32 - 22).pow(2) + (y as i32 - 7).pow(2) <= 13;
+            if wave || ember {
+                let offset = ((y * SIDE + x) * 4) as usize;
+                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+    TrayImage::from_rgba(rgba, SIDE, SIDE)
+}
+
 struct ForecastViewer {
     body: Body,
-    tray: Option<Tray>,
-    tray_armed: bool,
-    reveal: Arc<AtomicBool>,
-    quit: Arc<AtomicBool>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    desktop_presence: Option<DesktopPresence>,
     wait: LivingWait,
     launch_water: Surface,
 }
@@ -46,35 +136,17 @@ impl ForecastViewer {
     fn open(ctx: &egui::Context, ingress: &Ingress) -> Result<Self> {
         Ok(Self {
             body: Body::open(ctx, ingress)?,
-            tray: None,
-            tray_armed: false,
-            reveal: Arc::new(AtomicBool::new(false)),
-            quit: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            desktop_presence: None,
             wait: LivingWait::default(),
             launch_water: Surface::new(Wetness::Wet),
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn arm_tray(&mut self, ctx: &egui::Context) {
-        if self.tray_armed || !matches!(self.body, Body::Ready(_)) {
-            return;
-        }
-        self.tray_armed = true;
-        let wake = NativeWake::from_context(ctx);
-        let reveal = Arc::clone(&self.reveal);
-        let quit = Arc::clone(&self.quit);
-        match Tray::raise(move |signal| match signal {
-            TraySignal::Reveal => {
-                reveal.store(true, Ordering::Release);
-                let _woken = wake.wake();
-            }
-            TraySignal::Quit => {
-                quit.store(true, Ordering::Release);
-                let _woken = wake.wake();
-            }
-        }) {
-            Ok(tray) => self.tray = Some(tray),
-            Err(error) => eprintln!("could not raise HRRR tray icon: {error:#}"),
+        if self.desktop_presence.is_none() && matches!(self.body, Body::Ready(_)) {
+            self.desktop_presence = Some(DesktopPresence::raise(ctx));
         }
     }
 
@@ -95,34 +167,38 @@ impl NativeApp for ForecastViewer {
     const CRASH_REPORTS: bool = true;
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.arm_tray(ui.ctx());
         self.draw_body(ui);
     }
 
     fn close_requested(&mut self) -> CloseDisposition {
-        match &mut self.body {
-            Body::Ready(weather) => {
-                if weather.close_to_tray_enabled()
-                    && self.tray.as_ref().is_some_and(Tray::available)
-                {
-                    CloseDisposition::HideOrExit
-                } else {
-                    CloseDisposition::Exit
-                }
-            }
-            body => {
-                body.cancel();
-                CloseDisposition::Exit
-            }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Body::Ready(weather) = &self.body
+            && weather.close_to_tray_enabled()
+            && self
+                .desktop_presence
+                .as_ref()
+                .is_some_and(DesktopPresence::available)
+        {
+            return CloseDisposition::HideOrExit;
         }
+        self.body.cancel();
+        CloseDisposition::Exit
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn exit_requested(&self) -> bool {
-        self.quit.load(Ordering::Acquire)
+        self.desktop_presence
+            .as_ref()
+            .is_some_and(|presence| presence.requests.quit.load(Ordering::Acquire))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn take_reveal_request(&mut self) -> bool {
-        self.reveal.swap(false, Ordering::AcqRel)
+        self.desktop_presence
+            .as_ref()
+            .is_some_and(|presence| presence.requests.reveal.swap(false, Ordering::AcqRel))
     }
 
     fn service_deadline(&self, now: Instant) -> Option<Instant> {

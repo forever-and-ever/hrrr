@@ -44,7 +44,7 @@ bytes = "1.12.1"
 crossbeam-channel = "0.5.16"
 brass_poolrooms = "0.16.0"
 egui = "=0.36.1"
-eternalist-apps = { version = "0.13.0", features = ["serde"] }
+eternalist-apps = { version = "0.15.0", features = ["serde"] }
 fast-mvt = { version = "0.6.2", default-features = false, features = ["reader"] }
 geo-types = "0.7.20"
 grib = { version = "0.18.2", default-features = false }
@@ -72,12 +72,9 @@ winresource = "0.1.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 flate2 = "1.1.10"
-nix = { version = "0.31.3", default-features = false, features = ["poll"] }
 tar = { version = "0.4.46", default-features = false }
-x11rb = { version = "0.14.0", default-features = false, features = ["randr"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon = { version = "0.24.2", default-features = false }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]
