@@ -49,7 +49,6 @@ grib = { version = "0.18.2", default-features = false }
 hrrr-contract = { path = "crates/hrrr-contract", version = "0.6.0", features = ["serde"] }
 jiff = "0.2.35"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
 sha2 = "0.11.0"
 toml = "1.1.5"
 ureq = "3.4.0"
