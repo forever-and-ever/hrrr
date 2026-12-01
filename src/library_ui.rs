@@ -5,15 +5,6 @@ use brass_poolrooms::{
 };
 use eternalist_apps::CabinetAction;
 
-/// Card mechanisms are small under a pointer and medium under a fingertip.
-fn card_mechanism_size(ctx: &egui::Context) -> MechanismSize {
-    if eternalist_apps::Capabilities::of(ctx).touch {
-        MechanismSize::Medium
-    } else {
-        MechanismSize::Small
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum Action<T> {
     New,
@@ -55,7 +46,7 @@ pub fn active_card<T>(
     let _title = ui.horizontal(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         let rename = Monoglyph::symbol(Symbol::Rename)
-            .size(card_mechanism_size(ui.ctx()))
+            .size(MechanismSize::Medium)
             .show(ui)
             .on_hover_text("Rename");
         crate::witness::response(ui, hrrr_contract::Target::ViewRename, &rename);
@@ -89,7 +80,7 @@ pub fn active_card<T>(
     });
     let _controls = ui.horizontal_wrapped(|ui| {
         let create = Monoglyph::symbol(Symbol::Add)
-            .size(card_mechanism_size(ui.ctx()))
+            .size(MechanismSize::Medium)
             .show(ui)
             .on_hover_text(format!("New {noun}"));
         crate::witness::response(ui, hrrr_contract::Target::ViewCreate, &create);
