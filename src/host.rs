@@ -1,6 +1,6 @@
 use crate::{
     app::WeatherApp,
-    application_paths::{ApplicationPaths, InstanceGuard, PRODUCT},
+    application_paths::{ApplicationPaths, PRODUCT},
     basemap_artifact::{self, InstallPhase, InstallProgress, Supply},
     map::{MapGpu, Tier},
     witness,
@@ -28,8 +28,12 @@ use std::{
     time::Instant,
 };
 
-pub fn run(ingress: Ingress, ctx: egui::Context) -> Result<()> {
-    eternalist_apps::run_with(ingress, ctx, ForecastViewer::open)
+pub fn run(ingress: Ingress, prepare: impl FnOnce(&Ingress) -> Result<()>) -> Result<()> {
+    eternalist_apps::run_with(ingress, egui::Context::default(), |ctx, ingress| {
+        prepare(ingress)?;
+        chrome::install(ctx);
+        ForecastViewer::open(ctx, ingress)
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -163,6 +167,7 @@ impl NativeApp for ForecastViewer {
     const PRODUCT: ProductIdentity = PRODUCT;
     const RELEASE: &'static str = env!("CARGO_PKG_VERSION");
     const WINDOW: WindowSpec = WindowSpec::new(PRODUCT.name(), [1_440.0, 920.0]);
+    const SINGLE_INSTANCE: bool = true;
     const CRASH_REPORTS: bool = true;
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -267,14 +272,12 @@ impl NativeApp for ForecastViewer {
 
 struct Seed {
     paths: ApplicationPaths,
-    instance: InstanceGuard,
 }
 
 impl Seed {
     fn claim(ingress: &Ingress) -> Result<Self> {
         let paths = ApplicationPaths::claim(ingress)?;
-        let instance = paths.lock_instance()?;
-        Ok(Self { paths, instance })
+        Ok(Self { paths })
     }
 
     fn archive(&self) -> Result<PathBuf> {
@@ -282,7 +285,7 @@ impl Seed {
     }
 
     fn open(self, ctx: &egui::Context) -> Result<WeatherApp> {
-        WeatherApp::open_at(ctx, self.paths, self.instance)
+        WeatherApp::open_at(ctx, self.paths)
     }
 }
 

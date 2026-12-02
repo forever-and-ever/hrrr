@@ -1,8 +1,15 @@
+use egui_tester::PixelRegion;
+
 use std::time::Duration;
 
-use egui_tester::{AppCommand, Button, Frame, Network, Result, WindowQuery, demand};
+use egui_tester::{
+    AppCommand, Button, Frame, Key, Network, Result, WindowQuery, X11Session, demand,
+};
 
-use crate::harness::{Harness, TITLE};
+use crate::{
+    harness::{Harness, TITLE},
+    observation::Observation,
+};
 
 const TRAY: &str = "HRRR tray";
 const MENU: &str = "HRRR tray menu";
@@ -23,7 +30,9 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
         Ok(controller.find_window("i3bar")?.is_some())
     })?;
 
-    let app = harness.launch(false)?;
+    let app = harness.launch(true)?;
+    let mut witness = app.witness()?.typed::<Observation>();
+    let _ready = witness.wait_surface_presented(&app, Duration::from_secs(15))?;
     let main = controller.wait_window_query(
         &app,
         WindowQuery::title_exact(TITLE),
@@ -45,6 +54,43 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
                 .is_empty())
         },
     )?;
+    let window = WindowQuery::title_exact(TITLE);
+    relaunch(harness)?;
+    let activated = controller.wait_window_query(&app, window.clone(), Duration::from_secs(5))?;
+    demand(
+        activated.id() == main.id(),
+        "activation replaced the concealed window",
+    )?;
+    let session = harness
+        .testbed
+        .x11_session(&app, window.clone(), Duration::from_secs(2))?;
+    rendered(harness, &session, "instance-restored.png")?;
+
+    relaunch(harness)?;
+    demand(
+        controller.find_windows(&window)? == [activated],
+        "activation of a visible window created a rival or replaced the original",
+    )?;
+    // Send a real key without the controller focusing the window.
+    let before = session.capture()?;
+    let _settings = controller.key(Key::Function(2))?;
+    let close = witness.wait_anchor(&app, "eternalist.settings.close", Duration::from_secs(5))?;
+    let region = PixelRegion::anchor(&close);
+    let focused = session.wait_changed_region(&before, region, 0.4, 45, Duration::from_secs(5))?;
+    if let Some(artifacts) = harness.artifacts {
+        focused.save_png(artifacts.join("instance-focused.png"))?;
+    }
+    let _dismiss = controller.key(Key::Escape)?;
+    let _dismissed = witness.wait(&app, Duration::from_secs(5), "settings to close", |frame| {
+        !frame.state.settings.open
+    })?;
+
+    let _close = session.close()?;
+    app.wait_until(
+        Duration::from_secs(5),
+        "window to hide before tray reveal",
+        || Ok(controller.find_windows(&window)?.is_empty()),
+    )?;
     let _reveal = controller.click(&tray, 8, 8, Button::Primary)?;
     let restored = controller.wait_window_query(
         &app,
@@ -56,19 +102,7 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
         WindowQuery::title_exact(TITLE),
         Duration::from_secs(2),
     )?;
-    let first = restored_session.capture()?;
-    let frame = if visible(&first) {
-        first
-    } else {
-        restored_session.wait_changed(&first, 0.001, 2, Duration::from_secs(5))?
-    };
-    demand(
-        visible(&frame),
-        "tray reveal mapped a window without product pixels",
-    )?;
-    if let Some(artifacts) = harness.artifacts {
-        frame.save_png(artifacts.join("tray-restored.png"))?;
-    }
+    rendered(harness, &restored_session, "tray-restored.png")?;
 
     controller.focus(&restored)?;
     let _close = restored_session.close()?;
@@ -100,6 +134,32 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
     )?;
     app.terminate()?;
     manager.terminate()
+}
+
+fn relaunch(harness: &Harness<'_>) -> Result<()> {
+    let secondary = harness.launch(false)?;
+    let exit = secondary.wait(Duration::from_secs(5))?;
+    demand(
+        exit.success() && exit.stdout.is_empty() && exit.stderr.is_empty(),
+        format!("secondary launch did not exit quietly: {exit:?}"),
+    )
+}
+
+fn rendered(harness: &Harness<'_>, session: &X11Session<'_, '_>, artifact: &str) -> Result<()> {
+    let first = session.capture()?;
+    let frame = if visible(&first) {
+        first
+    } else {
+        session.wait_changed(&first, 0.001, 2, Duration::from_secs(5))?
+    };
+    demand(
+        visible(&frame),
+        format!("{artifact}: revealed window without product pixels"),
+    )?;
+    if let Some(artifacts) = harness.artifacts {
+        frame.save_png(artifacts.join(artifact))?;
+    }
+    Ok(())
 }
 
 fn visible(frame: &Frame) -> bool {

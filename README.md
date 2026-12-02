@@ -105,7 +105,8 @@ clock, so rendering can stop completely without suspending domain time.
 
 Closing the window hides it only when **Close to tray** is enabled and both the
 native window system and tray support concealment. Otherwise close terminates
-the process. Left-click the tray icon to reveal the window; its context menu
+the process. Launching HRRR again reveals the existing window for the same
+state directory. Left-click the tray icon to reveal it as well; its context menu
 quits the process.
 
 ## Storage
@@ -159,7 +160,8 @@ test witness, and runs the complete Linux suite in private X11, XDG, process,
 network, and software-graphics namespaces. The stories prove inert launch;
 generated-help presentation and keyboard containment; panel traversal; field
 selection and restart restoration; transient and persistent probes; pin drag
-and undo; and tray hide, reveal, menu, and quit behavior. Failure evidence is
+and undo; and tray hide, reveal, menu, quit, and duplicate-launch activation.
+Failure evidence is
 retained under `/tmp/hrrr-acceptance-artifacts` by default.
 
 The acceptance executable also performs HRRR's presentation take, which is

@@ -1,10 +1,7 @@
 use crate::cache::{CacheClass, CacheManager, CacheStore};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use eternalist_apps::{Ingress, ProductIdentity};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub const PRODUCT: ProductIdentity = ProductIdentity::declare(
     hrrr_contract::PRODUCT_IDENTIFIER,
@@ -17,13 +14,7 @@ pub struct ApplicationPaths {
     pub state: PathBuf,
     pub data: PathBuf,
     local_data: PathBuf,
-    runtime: Option<PathBuf>,
     cache: CacheManager,
-}
-
-#[derive(Debug)]
-pub struct InstanceGuard {
-    _file: File,
 }
 
 impl ApplicationPaths {
@@ -35,7 +26,6 @@ impl ApplicationPaths {
             state: platform.state,
             data: platform.data,
             local_data: platform.local_data,
-            runtime: platform.runtime,
             cache: CacheManager::standard(platform.cache),
         })
     }
@@ -85,10 +75,6 @@ impl ApplicationPaths {
     pub fn cache_manager(&self) -> CacheManager {
         self.cache.clone()
     }
-
-    pub fn lock_instance(&self) -> Result<InstanceGuard> {
-        InstanceGuard::claim(self.runtime.as_deref().unwrap_or(&self.state))
-    }
 }
 
 fn managed_basemap(roaming: &Path, local: &Path) -> PathBuf {
@@ -105,39 +91,14 @@ fn managed_basemap(roaming: &Path, local: &Path) -> PathBuf {
     }
 }
 
-impl InstanceGuard {
-    fn claim(root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
-        let path = root.join("instance.lock");
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        file.try_lock()
-            .context("another HRRR instance already owns the application state")?;
-        Ok(InstanceGuard { _file: file })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn one_state_domain_admits_one_writer() -> Result<()> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = std::env::temp_dir().join(format!("hrrr-lock-{}-{nonce}", std::process::id()));
-        let first = InstanceGuard::claim(&root)?;
-        assert!(InstanceGuard::claim(&root).is_err());
-        drop(first);
-        let _successor = InstanceGuard::claim(&root)?;
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
+    use anyhow::Context as _;
+    use std::{
+        fs::File,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn machine_local_basemaps_supersede_roaming_legacy_archives() -> Result<()> {

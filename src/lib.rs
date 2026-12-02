@@ -1,3 +1,5 @@
+use eternalist_apps::StateLock;
+
 use std::io::Write as _;
 
 use anyhow::Result;
@@ -46,37 +48,38 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Some("basemap") => run_basemap(arguments),
-        Some("--run") => {
-            pin_run(arguments)?;
-            run_gui()
-        }
+        Some("--run") => run_gui_with(|ingress| pin_run(ingress, arguments)),
         Some(other) => anyhow::bail!("unknown command `{other}`; run `hrrr --help`"),
         None => anyhow::bail!("command is not valid UTF-8"),
     }
 }
 
-/// Enter the native HRRR application directly.
-///
-/// # Errors
-///
-/// Returns native-host, storage, or application startup failures.
 pub fn run_gui() -> Result<()> {
-    let ctx = egui::Context::default();
-    brass_poolrooms::chrome::install(&ctx);
-    let trace = eternalist_apps::TraceGuard::arm()?;
-    let result = host::run(eternalist_apps::Ingress::Desktop, ctx);
-    trace.flush();
+    run_gui_with(|_| Ok(()))
+}
+
+fn run_gui_with(prepare: impl FnOnce(&eternalist_apps::Ingress) -> Result<()>) -> Result<()> {
+    let mut trace = None;
+    let result = host::run(eternalist_apps::Ingress::Desktop, |ingress| {
+        trace = Some(eternalist_apps::TraceGuard::arm()?);
+        prepare(ingress)
+    });
+    if let Some(trace) = trace {
+        trace.flush();
+    }
     result
 }
 
 /// Persist `hrrr --run`'s forecast run as the session's fixed selection, so the
 /// GUI opens on it and adopts no newer run.
-fn pin_run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+fn pin_run(
+    ingress: &eternalist_apps::Ingress,
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<()> {
     let (Some(run), None) = (arguments.next(), arguments.next()) else {
         anyhow::bail!("usage: hrrr --run finished|YYYYMMDDHH");
     };
-    let paths = application_paths::ApplicationPaths::claim(&eternalist_apps::Ingress::Desktop)?;
-    let _instance = paths.lock_instance()?;
+    let paths = application_paths::ApplicationPaths::claim(ingress)?;
     let path = paths.session_state_path();
     let (mut session, _migrated) = state::SessionState::load(&path)?;
     let run = match run.to_str() {
@@ -105,7 +108,7 @@ fn run_basemap(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Resul
     let paths = application_paths::ApplicationPaths::claim(&eternalist_apps::Ingress::Desktop)?;
     match operation.as_str() {
         "install" => {
-            let _instance = paths.lock_instance()?;
+            let _instance = StateLock::claim(&paths.state)?;
             let day = arguments.next();
             if arguments.next().is_some() {
                 anyhow::bail!("usage: hrrr basemap install [YYYYMMDD]");
@@ -128,7 +131,7 @@ fn run_basemap(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Resul
             Ok(())
         }
         "remove" if arguments.next().is_none() => {
-            let _instance = paths.lock_instance()?;
+            let _instance = StateLock::claim(&paths.state)?;
             basemap_artifact::remove(&paths)
         }
         _ => anyhow::bail!(
@@ -202,9 +205,7 @@ fn reexec_without(_names: &[&str]) -> Result<()> {
 /// Enter HRRR through Android's `NativeActivity` boundary.
 #[cfg(target_os = "android")]
 pub fn run_android(android: eternalist_apps::AndroidApp) -> Result<()> {
-    let ctx = egui::Context::default();
-    brass_poolrooms::chrome::install(&ctx);
-    host::run(eternalist_apps::Ingress::Android(android), ctx)
+    host::run(eternalist_apps::Ingress::Android(android), |_| Ok(()))
 }
 
 /// `NativeActivity` entry point discovered by Android's loader.

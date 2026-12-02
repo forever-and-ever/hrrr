@@ -1,6 +1,6 @@
 use crate::view::ViewSlot;
 use crate::{
-    application_paths::{ApplicationPaths, InstanceGuard},
+    application_paths::ApplicationPaths,
     basemap_artifact,
     cache::Custodian,
     cartograph::ENVELOPE,
@@ -458,7 +458,6 @@ impl DurableState {
 }
 
 pub struct WeatherApp {
-    _instance: InstanceGuard,
     capabilities: Capabilities,
     disposition: Disposition,
     map_multitouch: bool,
@@ -505,11 +504,7 @@ pub struct WeatherApp {
 }
 
 impl WeatherApp {
-    pub fn open_at(
-        ctx: &egui::Context,
-        paths: ApplicationPaths,
-        instance: InstanceGuard,
-    ) -> Result<Self> {
+    pub fn open_at(ctx: &egui::Context, paths: ApplicationPaths) -> Result<Self> {
         let capabilities = Capabilities::of(ctx);
         let legacy_views = Configuration::migrate_legacy_views(&paths.config_path())?;
         let configuration: ConfigurationLedger<Configuration> = ConfigurationLedger::raise(
@@ -590,7 +585,6 @@ impl WeatherApp {
             scribe.mark();
         }
         let app = Self {
-            _instance: instance,
             capabilities,
             disposition: Disposition::for_capabilities(capabilities),
             map_multitouch: false,
