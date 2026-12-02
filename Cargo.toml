@@ -43,7 +43,7 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.16"
 brass_poolrooms = "0.16.0"
 egui = "=0.36.1"
-eternalist-apps = { version = "0.15.0", features = ["serde"] }
+eternalist-apps = { version = "0.15.2", features = ["serde"] }
 eternalist-cartography = "0.1.0"
 grib = { version = "0.18.2", default-features = false }
 hrrr-contract = { path = "crates/hrrr-contract", version = "0.6.0", features = ["serde"] }
