@@ -12,7 +12,7 @@ use brass_poolrooms::{
 };
 use crossbeam_channel::{Receiver, bounded};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use eternalist_apps::tray::{Signal, Tray, TrayImage, TraySpec};
+use eternalist_apps::tray::{Signal, Tray, TrayFace, TraySpec};
 use eternalist_apps::{
     Capabilities, CloseDisposition, Ingress, LivingWait, NativeApp, NativeWake, ProductIdentity,
     WindowSpec,
@@ -55,11 +55,12 @@ impl DesktopPresence {
         let requests = Arc::new(TrayRequests::default());
         let pending = Arc::clone(&requests);
         let wake = NativeWake::from_context(ctx);
-        let tray = tray_image().and_then(|image| {
+        let tray = tray_face().and_then(|resting| {
             Tray::raise(
                 TraySpec {
                     product: PRODUCT,
-                    image,
+                    resting,
+                    lit: None,
                     reveal_label: "Open HRRR",
                     #[cfg(target_os = "linux")]
                     quit_label: "Quit HRRR",
@@ -90,41 +91,16 @@ impl DesktopPresence {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn tray_image() -> Result<TrayImage> {
-    let rgba = include_bytes!("../assets/hrrr-tray-x11.mask")
-        .iter()
-        .copied()
-        .filter(|pixel| *pixel != b'\n')
-        .map(|pixel| match pixel {
-            b'.' => Ok([0, 0, 0, 0]),
-            b'+' => Ok([0xe8, 0xdf, 0xc7, 0xff]),
-            b'*' => Ok([0xd0, 0x77, 0x4b, 0xff]),
-            invalid => anyhow::bail!("invalid HRRR tray mask pixel: {invalid}"),
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_flattened();
-    TrayImage::from_rgba(rgba, 24, 24)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn tray_image() -> Result<TrayImage> {
-    const SIDE: u32 = 32;
-    let mut rgba = vec![0_u8; (SIDE * SIDE * 4) as usize];
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let wave = [8_i32, 15, 22].into_iter().any(|axis| {
-                let bend = ((x as f32 * 0.55).sin() * 2.0).round() as i32;
-                (y as i32 - axis - bend).abs() <= 1 && (3..29).contains(&x)
-            });
-            let ember = (x as i32 - 22).pow(2) + (y as i32 - 7).pow(2) <= 13;
-            if wave || ember {
-                let offset = ((y * SIDE + x) * 4) as usize;
-                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
-    }
-    TrayImage::from_rgba(rgba, SIDE, SIDE)
+/// The low sun in ember and the wind barb in bronze.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn tray_face() -> Result<TrayFace> {
+    TrayFace::engrave(
+        [
+            include_str!("../assets/hrrr-tray-16.mask"),
+            include_str!("../assets/hrrr-tray-24.mask"),
+        ],
+        &[('*', [0xd0, 0x77, 0x4b]), ('+', [0xb8, 0x8d, 0x55])],
+    )
 }
 
 struct ForecastViewer {
