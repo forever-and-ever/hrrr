@@ -311,6 +311,14 @@ impl<O: StoryObserver> AndroidHrrr<'_, O> {
     }
 
     fn select_field(&mut self, field: Field) -> Result<()> {
+        if matches!(
+            field,
+            Field::Upper300 | Field::Upper500 | Field::Upper700 | Field::Upper850
+        ) {
+            return Err(verdict(format!(
+                "{field:?} lies below the first screenful and has no calibrated tap position"
+            )));
+        }
         if field == Field::AirQuality && !self.field_scrolled {
             let _receipt = self.story.swipe(
                 "reveal air-quality field",
@@ -672,6 +680,10 @@ const fn field_action(field: Field) -> &'static str {
         Field::SeaLevelPressure => "select sea-level pressure field",
         Field::Wind => "select wind field",
         Field::AirQuality => "select air-quality field",
+        Field::Upper300 => "select 300 mb height and wind field",
+        Field::Upper500 => "select 500 mb height and wind field",
+        Field::Upper700 => "select 700 mb height and wind field",
+        Field::Upper850 => "select 850 mb height and wind field",
     }
 }
 
@@ -680,6 +692,7 @@ const fn field_x(field: Field) -> f32 {
         Field::QpfTotal | Field::Temperature | Field::CloudCover => 0.255,
         Field::QpfHourly | Field::DewPoint | Field::SeaLevelPressure => 0.745,
         Field::SurfaceSmoke | Field::Wind | Field::AirQuality => 0.50,
+        Field::Upper300 | Field::Upper500 | Field::Upper700 | Field::Upper850 => 0.50,
     }
 }
 
@@ -691,6 +704,8 @@ const fn field_y(field: Field) -> f32 {
         Field::CloudCover | Field::SeaLevelPressure => 0.840,
         Field::Wind => 0.895,
         Field::AirQuality => 0.905,
+        // Never tapped: `select_field` refuses these before asking for a position.
+        Field::Upper300 | Field::Upper500 | Field::Upper700 | Field::Upper850 => 0.965,
     }
 }
 

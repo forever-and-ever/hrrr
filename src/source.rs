@@ -3,7 +3,8 @@ use crate::{
     cache::CacheStore,
     decode,
     model::{
-        AqmBundle, BladeKey, ForecastRun, ForecastSystem, LeadHour, Product, RunExtent, RunId,
+        AqmBundle, BladeKey, ForecastRun, ForecastSystem, HrrrFile, LeadHour, Product, RunExtent,
+        RunId,
     },
 };
 use anyhow::{Context as _, Result, bail};
@@ -70,17 +71,22 @@ impl Source {
             if publication == Publication::Finished && extent.published() != run.horizon()? {
                 continue;
             }
-            let Ok(index) = self.index(run.id, LeadHour::ZERO) else {
-                continue;
-            };
+            let indexes = HrrrFile::ALL.map(|file| self.index(run.id, LeadHour::ZERO, file).ok());
             let complete = Product::ALL
                 .iter()
                 .copied()
                 .filter(|product| product.system() == ForecastSystem::Hrrr)
                 .all(|product| {
                     product.ingredients().iter().all(|&ingredient| {
-                        BladeKey::forge(run, LeadHour::ZERO, product, ingredient)
-                            .is_some_and(|key| select_range(&index, key).is_ok())
+                        BladeKey::forge(run, LeadHour::ZERO, product, ingredient).is_some_and(
+                            |key| {
+                                let slot = key.hrrr_file().and_then(|file| {
+                                    HrrrFile::ALL.iter().position(|&known| known == file)
+                                });
+                                slot.and_then(|slot| indexes[slot].as_deref())
+                                    .is_some_and(|index| select_range(index, key).is_ok())
+                            },
+                        )
                     })
                 });
             if complete {
@@ -109,22 +115,28 @@ impl Source {
     }
 
     fn survey_hrrr(&self, run: ForecastRun) -> Result<RunExtent> {
-        let prefix = data_prefix(run)?;
-        let url = format!("{HRRR_ORIGIN}/?list-type=2&prefix={prefix}");
-        let listing = self
-            .agent
-            .get(&url)
-            .call()
-            .with_context(|| format!("survey {run:?} publication frontier"))?
-            .body_mut()
-            .read_to_string()
-            .with_context(|| format!("read {run:?} publication inventory"))?;
-        if listing.contains("<IsTruncated>true</IsTruncated>") {
-            bail!("{run:?} publication inventory was unexpectedly truncated");
-        }
         let horizon = run.horizon()?;
-        let published = publication_frontier(&listing, &prefix, horizon)
-            .with_context(|| format!("{run:?} has no contiguous published forecast prefix"))?;
+        // An hour is ready only once every product file has published it.
+        let mut published = horizon;
+        for file in HrrrFile::ALL {
+            let prefix = data_prefix(run, file)?;
+            let url = format!("{HRRR_ORIGIN}/?list-type=2&prefix={prefix}");
+            let listing = self
+                .agent
+                .get(&url)
+                .call()
+                .with_context(|| format!("survey {run:?} {file:?} publication frontier"))?
+                .body_mut()
+                .read_to_string()
+                .with_context(|| format!("read {run:?} {file:?} publication inventory"))?;
+            if listing.contains("<IsTruncated>true</IsTruncated>") {
+                bail!("{run:?} {file:?} publication inventory was unexpectedly truncated");
+            }
+            let frontier = publication_frontier(&listing, &prefix, horizon).with_context(|| {
+                format!("{run:?} has no contiguous published {file:?} forecast prefix")
+            })?;
+            published = published.min(frontier);
+        }
         RunExtent::forge(run, published)
     }
 
@@ -153,9 +165,10 @@ impl Source {
             &blade,
             |bytes| decode::validate(key, bytes).is_ok(),
             || {
-                let index = self.index(key.run.id, key.lead)?;
+                let file = key.hrrr_file().context("HRRR blade has no product file")?;
+                let index = self.index(key.run.id, key.lead, file)?;
                 let range = select_range(&index, key)?;
-                let url = data_url(key.run.id, key.lead)?;
+                let url = data_url(key.run.id, key.lead, file)?;
                 let mut response = self
                     .agent
                     .get(&url)
@@ -215,9 +228,9 @@ impl Source {
         )
     }
 
-    fn index(&self, run: RunId, lead: LeadHour) -> Result<String> {
-        let blade = index_blade(run, lead)?;
-        let url = format!("{}.idx", data_url(run, lead)?);
+    fn index(&self, run: RunId, lead: LeadHour, file: HrrrFile) -> Result<String> {
+        let blade = index_blade(run, lead, file)?;
+        let url = format!("{}.idx", data_url(run, lead, file)?);
         let bytes = self.cache.resolve(
             &blade,
             |bytes| std::str::from_utf8(bytes).is_ok_and(valid_index),
@@ -264,23 +277,24 @@ fn aqm_bundle_blade(run: ForecastRun, bundle: AqmBundle) -> Result<PathBuf> {
         .join(format!("{}.grib2", bundle.file_stem())))
 }
 
-fn index_blade(run: RunId, lead: LeadHour) -> Result<PathBuf> {
-    Ok(frame_chamber(run, lead)?.join("surface.idx"))
+fn index_blade(run: RunId, lead: LeadHour, file: HrrrFile) -> Result<PathBuf> {
+    Ok(frame_chamber(run, lead)?.join(file.index_name()))
 }
 
-fn data_url(run: RunId, lead: LeadHour) -> Result<String> {
+fn data_url(run: RunId, lead: LeadHour, file: HrrrFile) -> Result<String> {
     Ok(format!(
         "{HRRR_ORIGIN}/{}{:02}.grib2",
-        data_prefix(ForecastRun::hrrr(run))?,
+        data_prefix(ForecastRun::hrrr(run), file)?,
         lead.get()
     ))
 }
 
-fn data_prefix(run: ForecastRun) -> Result<String> {
+fn data_prefix(run: ForecastRun, file: HrrrFile) -> Result<String> {
     Ok(format!(
-        "hrrr.{}/conus/hrrr.t{:02}z.wrfsfcf",
+        "hrrr.{}/conus/hrrr.t{:02}z.{}",
         run.id.date()?,
-        run.id.cycle()?
+        run.id.cycle()?,
+        file.stem()
     ))
 }
 
@@ -469,6 +483,43 @@ mod tests {
             select_range(ZERO, key(Product::QpfHour, Scalar)?)?,
             200..=259
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_levels_are_cut_from_their_own_file_inventory() -> Result<()> {
+        // Real `wrfprsf01` records: other variables share the 500 mb level.
+        const PRESSURE: &str = "\
+252:101900000:d=2026120911:HGT:550 mb:1 hour fcst:\n\
+253:102624585:d=2026120911:HGT:500 mb:1 hour fcst:\n\
+254:103354032:d=2026120911:TMP:500 mb:1 hour fcst:\n\
+259:107333467:d=2026120911:UGRD:500 mb:1 hour fcst:\n\
+260:107936418:d=2026120911:VGRD:500 mb:1 hour fcst:\n\
+261:108522742:d=2026120911:ABSV:500 mb:1 hour fcst:\n";
+        let run = ForecastRun::hrrr(RunId::forge(1_785_272_400)?);
+        let key = |ingredient| {
+            BladeKey::forge(run, LeadHour::forge(1)?, Product::Upper500, ingredient)
+                .context("lawful test blade")
+        };
+        let height = key(crate::model::Ingredient::Height)?;
+        assert_eq!(height.hrrr_file(), Some(HrrrFile::Pressure));
+        assert_eq!(select_range(PRESSURE, height)?, 102_624_585..=103_354_031);
+        assert_eq!(
+            select_range(PRESSURE, key(crate::model::Ingredient::Eastward)?)?,
+            107_333_467..=107_936_417
+        );
+        assert_eq!(
+            select_range(PRESSURE, key(crate::model::Ingredient::Northward)?)?,
+            107_936_418..=108_522_741
+        );
+        let surface = BladeKey::forge(
+            run,
+            LeadHour::forge(1)?,
+            Product::Temperature,
+            crate::model::Ingredient::Scalar,
+        )
+        .context("lawful test blade")?;
+        assert_eq!(surface.hrrr_file(), Some(HrrrFile::Surface));
         Ok(())
     }
 

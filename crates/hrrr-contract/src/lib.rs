@@ -66,10 +66,14 @@ pub enum Field {
     SeaLevelPressure,
     Wind,
     AirQuality,
+    Upper300,
+    Upper500,
+    Upper700,
+    Upper850,
 }
 
 impl Field {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::QpfTotal,
         Self::QpfHourly,
         Self::SurfaceSmoke,
@@ -79,6 +83,10 @@ impl Field {
         Self::SeaLevelPressure,
         Self::Wind,
         Self::AirQuality,
+        Self::Upper300,
+        Self::Upper500,
+        Self::Upper700,
+        Self::Upper850,
     ];
 
     /// Kebab-case identity on the witness wire, also HRRR's cache name.
@@ -94,6 +102,10 @@ impl Field {
             Self::SeaLevelPressure => "pressure",
             Self::Wind => "wind",
             Self::AirQuality => "air-quality",
+            Self::Upper300 => "upper-300",
+            Self::Upper500 => "upper-500",
+            Self::Upper700 => "upper-700",
+            Self::Upper850 => "upper-850",
         }
     }
 }
