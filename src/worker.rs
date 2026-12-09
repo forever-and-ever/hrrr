@@ -228,6 +228,21 @@ fn forge_recipe(
             )?;
             Ok(Arc::new(FieldGrid::forge_vector(&eastward, &northward)?))
         }
+        FieldShape::HeightWind => {
+            let load = |blades: &mut BladeBank, ingredient| -> Result<Arc<FieldGrid>> {
+                blades.load(
+                    source,
+                    key.blade_at(lead, ingredient)
+                        .context("height-and-wind recipe lacks an ingredient")?,
+                )
+            };
+            let height = load(blades, Ingredient::Height)?;
+            let eastward = load(blades, Ingredient::Eastward)?;
+            let northward = load(blades, Ingredient::Northward)?;
+            Ok(Arc::new(FieldGrid::forge_scalar_with_wind(
+                &height, &eastward, &northward,
+            )?))
+        }
         FieldShape::AirQuality => {
             let fine_particulate = blades.load(
                 source,

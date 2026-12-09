@@ -260,7 +260,7 @@ const fn coverage(beats: &[Beat]) -> u32 {
     mask
 }
 
-const fn field_coverage(beats: &[Beat]) -> u16 {
+const fn field_coverage(beats: &[Beat]) -> u32 {
     let mut mask = 0;
     let mut index = 0;
     while index < beats.len() {
@@ -344,6 +344,10 @@ const FIELDS: &[Beat] = &[
     Beat::Act(Act::SelectField(Field::SeaLevelPressure)),
     Beat::Act(Act::SelectField(Field::Wind)),
     Beat::Act(Act::SelectField(Field::AirQuality)),
+    Beat::Act(Act::SelectField(Field::Upper300)),
+    Beat::Act(Act::SelectField(Field::Upper500)),
+    Beat::Act(Act::SelectField(Field::Upper700)),
+    Beat::Act(Act::SelectField(Field::Upper850)),
 ];
 
 const FORECAST: &[Beat] = &[
@@ -417,6 +421,10 @@ const COMPREHENSIVE: &[Beat] = &[
     Beat::Act(Act::SelectField(Field::SeaLevelPressure)),
     Beat::Act(Act::SelectField(Field::Wind)),
     Beat::Act(Act::SelectField(Field::AirQuality)),
+    Beat::Act(Act::SelectField(Field::Upper300)),
+    Beat::Act(Act::SelectField(Field::Upper500)),
+    Beat::Act(Act::SelectField(Field::Upper700)),
+    Beat::Act(Act::SelectField(Field::Upper850)),
     Beat::Act(Act::SelectField(Field::QpfTotal)),
     Beat::Chapter("Forecast time and run"),
     Beat::Act(Act::SelectPanel(Panel::Forecast)),

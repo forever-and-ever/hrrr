@@ -42,6 +42,15 @@ impl FixedSurfaceLaw {
         scaled_value: 10_000,
     };
 
+    /// An isobaric surface; GRIB 2 stores its pressure in pascals.
+    const fn isobaric(hectopascals: i32) -> Self {
+        Self {
+            kind: 100,
+            scale_factor: 0,
+            scaled_value: hectopascals * 100,
+        }
+    }
+
     const fn metres_above_ground(metres: i32) -> Self {
         Self {
             kind: 103,
@@ -143,15 +152,45 @@ impl AqmBundle {
     }
 }
 
+/// The HRRR product file a field is cut from; each has its own `.idx`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum HrrrFile {
+    /// `wrfsfc`: surface and near-surface fields.
+    Surface,
+    /// `wrfprs`: fields on isobaric surfaces.
+    Pressure,
+}
+
+impl HrrrFile {
+    pub(crate) const ALL: [Self; 2] = [Self::Surface, Self::Pressure];
+
+    /// The file-name stem NOAA publishes before the forecast hour.
+    pub(crate) const fn stem(self) -> &'static str {
+        match self {
+            Self::Surface => "wrfsfcf",
+            Self::Pressure => "wrfprsf",
+        }
+    }
+
+    /// The cached inventory's name.
+    pub(crate) const fn index_name(self) -> &'static str {
+        match self {
+            Self::Surface => "surface.idx",
+            Self::Pressure => "pressure.idx",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AcquisitionLaw {
-    Hrrr(InventoryLaw),
+    Hrrr(HrrrFile, InventoryLaw),
     Aqm(AqmBundle),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Ingredient {
     Scalar,
+    Height,
     Eastward,
     Northward,
     FineParticulate,
@@ -161,6 +200,11 @@ pub(crate) enum Ingredient {
 
 const SCALAR_INGREDIENTS: &[Ingredient] = &[Ingredient::Scalar];
 const VECTOR_INGREDIENTS: &[Ingredient] = &[Ingredient::Eastward, Ingredient::Northward];
+const HEIGHT_WIND_INGREDIENTS: &[Ingredient] = &[
+    Ingredient::Height,
+    Ingredient::Eastward,
+    Ingredient::Northward,
+];
 const AIR_QUALITY_INGREDIENTS: &[Ingredient] = &[
     Ingredient::FineParticulate,
     Ingredient::OzoneEightHour,
@@ -175,10 +219,15 @@ struct IngredientLaw {
 }
 
 impl IngredientLaw {
-    const fn hrrr(cache_suffix: &'static str, inventory: InventoryLaw, grib: GribLaw) -> Self {
+    const fn hrrr(
+        file: HrrrFile,
+        cache_suffix: &'static str,
+        inventory: InventoryLaw,
+        grib: GribLaw,
+    ) -> Self {
         Self {
             cache_suffix,
-            acquisition: AcquisitionLaw::Hrrr(inventory),
+            acquisition: AcquisitionLaw::Hrrr(file, inventory),
             grib,
         }
     }
@@ -199,6 +248,12 @@ enum FieldRecipe {
         eastward: IngredientLaw,
         northward: IngredientLaw,
     },
+    /// A level's height with the wind that blows through it.
+    HeightWind {
+        height: IngredientLaw,
+        eastward: IngredientLaw,
+        northward: IngredientLaw,
+    },
     AirQuality {
         fine_particulate: IngredientLaw,
         ozone_eight_hour: IngredientLaw,
@@ -208,13 +263,18 @@ enum FieldRecipe {
 
 impl FieldRecipe {
     const fn scalar(inventory: InventoryLaw, grib: GribLaw) -> Self {
-        Self::Scalar(IngredientLaw::hrrr("", inventory, grib))
+        Self::scalar_in(HrrrFile::Surface, inventory, grib)
+    }
+
+    const fn scalar_in(file: HrrrFile, inventory: InventoryLaw, grib: GribLaw) -> Self {
+        Self::Scalar(IngredientLaw::hrrr(file, "", inventory, grib))
     }
 
     const fn ingredients(self) -> &'static [Ingredient] {
         match self {
             Self::Scalar(_) => SCALAR_INGREDIENTS,
             Self::Vector { .. } => VECTOR_INGREDIENTS,
+            Self::HeightWind { .. } => HEIGHT_WIND_INGREDIENTS,
             Self::AirQuality { .. } => AIR_QUALITY_INGREDIENTS,
         }
     }
@@ -224,6 +284,9 @@ impl FieldRecipe {
             (Self::Scalar(law), Ingredient::Scalar) => Some(law),
             (Self::Vector { eastward, .. }, Ingredient::Eastward) => Some(eastward),
             (Self::Vector { northward, .. }, Ingredient::Northward) => Some(northward),
+            (Self::HeightWind { height, .. }, Ingredient::Height) => Some(height),
+            (Self::HeightWind { eastward, .. }, Ingredient::Eastward) => Some(eastward),
+            (Self::HeightWind { northward, .. }, Ingredient::Northward) => Some(northward),
             (
                 Self::AirQuality {
                     fine_particulate, ..
@@ -247,6 +310,7 @@ impl FieldRecipe {
         match self {
             Self::Scalar(_) => FieldShape::Scalar,
             Self::Vector { .. } => FieldShape::Vector,
+            Self::HeightWind { .. } => FieldShape::HeightWind,
             Self::AirQuality { .. } => FieldShape::AirQuality,
         }
     }
@@ -255,6 +319,7 @@ impl FieldRecipe {
         let law = match self {
             Self::Scalar(law)
             | Self::Vector { eastward: law, .. }
+            | Self::HeightWind { height: law, .. }
             | Self::AirQuality {
                 fine_particulate: law,
                 ..
@@ -265,7 +330,7 @@ impl FieldRecipe {
 
     const fn system(self) -> ForecastSystem {
         match self {
-            Self::Scalar(_) | Self::Vector { .. } => ForecastSystem::Hrrr,
+            Self::Scalar(_) | Self::Vector { .. } | Self::HeightWind { .. } => ForecastSystem::Hrrr,
             Self::AirQuality { .. } => ForecastSystem::Aqm,
         }
     }
@@ -275,6 +340,7 @@ impl FieldRecipe {
 pub(crate) enum FieldShape {
     Scalar,
     Vector,
+    HeightWind,
     AirQuality,
 }
 
@@ -369,6 +435,11 @@ macro_rules! field_arsenal {
 
             pub(crate) const fn shape(self) -> FieldShape {
                 self.law().recipe.shape()
+            }
+
+            /// Whether wind barbs are drawn over this field.
+            pub(crate) const fn has_barbs(self) -> bool {
+                matches!(self.shape(), FieldShape::Vector | FieldShape::HeightWind)
             }
 
             const fn ingredient_law(self, ingredient: Ingredient) -> Option<IngredientLaw> {
@@ -470,11 +541,13 @@ field_arsenal! {
             field: Wind,
             recipe: FieldRecipe::Vector {
                 eastward: IngredientLaw::hrrr(
+                    HrrrFile::Surface,
                     "eastward",
                     InventoryLaw::Contains(":UGRD:10 m above ground:"),
                     GribLaw::instant(2, 2, FixedSurfaceLaw::metres_above_ground(10)),
                 ),
                 northward: IngredientLaw::hrrr(
+                    HrrrFile::Surface,
                     "northward",
                     InventoryLaw::Contains(":VGRD:10 m above ground:"),
                     GribLaw::instant(2, 3, FixedSurfaceLaw::metres_above_ground(10)),
@@ -501,6 +574,110 @@ field_arsenal! {
                     "ozone-1h",
                     AqmBundle::OzoneOneHour,
                     GribLaw::daily_summary(14, 200, 0, 1),
+                ),
+            },
+        },
+    ],
+    [
+        Upper300 {
+            label: "300 MB · HEIGHT + WIND",
+            field: Upper300,
+            recipe: FieldRecipe::HeightWind {
+                height: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "height",
+                    InventoryLaw::Contains(":HGT:300 mb:"),
+                    GribLaw::instant(3, 5, FixedSurfaceLaw::isobaric(300)),
+                ),
+                eastward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "eastward",
+                    InventoryLaw::Contains(":UGRD:300 mb:"),
+                    GribLaw::instant(2, 2, FixedSurfaceLaw::isobaric(300)),
+                ),
+                northward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "northward",
+                    InventoryLaw::Contains(":VGRD:300 mb:"),
+                    GribLaw::instant(2, 3, FixedSurfaceLaw::isobaric(300)),
+                ),
+            },
+        },
+    ],
+    [
+        Upper500 {
+            label: "500 MB · HEIGHT + WIND",
+            field: Upper500,
+            recipe: FieldRecipe::HeightWind {
+                height: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "height",
+                    InventoryLaw::Contains(":HGT:500 mb:"),
+                    GribLaw::instant(3, 5, FixedSurfaceLaw::isobaric(500)),
+                ),
+                eastward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "eastward",
+                    InventoryLaw::Contains(":UGRD:500 mb:"),
+                    GribLaw::instant(2, 2, FixedSurfaceLaw::isobaric(500)),
+                ),
+                northward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "northward",
+                    InventoryLaw::Contains(":VGRD:500 mb:"),
+                    GribLaw::instant(2, 3, FixedSurfaceLaw::isobaric(500)),
+                ),
+            },
+        },
+    ],
+    [
+        Upper700 {
+            label: "700 MB · HEIGHT + WIND",
+            field: Upper700,
+            recipe: FieldRecipe::HeightWind {
+                height: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "height",
+                    InventoryLaw::Contains(":HGT:700 mb:"),
+                    GribLaw::instant(3, 5, FixedSurfaceLaw::isobaric(700)),
+                ),
+                eastward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "eastward",
+                    InventoryLaw::Contains(":UGRD:700 mb:"),
+                    GribLaw::instant(2, 2, FixedSurfaceLaw::isobaric(700)),
+                ),
+                northward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "northward",
+                    InventoryLaw::Contains(":VGRD:700 mb:"),
+                    GribLaw::instant(2, 3, FixedSurfaceLaw::isobaric(700)),
+                ),
+            },
+        },
+    ],
+    [
+        Upper850 {
+            label: "850 MB · HEIGHT + WIND",
+            field: Upper850,
+            recipe: FieldRecipe::HeightWind {
+                height: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "height",
+                    InventoryLaw::Contains(":HGT:850 mb:"),
+                    GribLaw::instant(3, 5, FixedSurfaceLaw::isobaric(850)),
+                ),
+                eastward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "eastward",
+                    InventoryLaw::Contains(":UGRD:850 mb:"),
+                    GribLaw::instant(2, 2, FixedSurfaceLaw::isobaric(850)),
+                ),
+                northward: IngredientLaw::hrrr(
+                    HrrrFile::Pressure,
+                    "northward",
+                    InventoryLaw::Contains(":VGRD:850 mb:"),
+                    GribLaw::instant(2, 3, FixedSurfaceLaw::isobaric(850)),
                 ),
             },
         },
@@ -1101,7 +1278,7 @@ impl BladeKey {
 
     pub(crate) fn index_match(self, descriptor: &str) -> bool {
         self.law().is_some_and(|law| match law.acquisition {
-            AcquisitionLaw::Hrrr(inventory) => inventory.matches(descriptor),
+            AcquisitionLaw::Hrrr(_, inventory) => inventory.matches(descriptor),
             AcquisitionLaw::Aqm(_) => false,
         })
     }
@@ -1123,7 +1300,15 @@ impl BladeKey {
     pub(crate) fn aqm_bundle(self) -> Option<AqmBundle> {
         match self.law()?.acquisition {
             AcquisitionLaw::Aqm(bundle) => Some(bundle),
-            AcquisitionLaw::Hrrr(_) => None,
+            AcquisitionLaw::Hrrr(..) => None,
+        }
+    }
+
+    /// The HRRR file holding this blade, or `None` for another system's.
+    pub(crate) fn hrrr_file(self) -> Option<HrrrFile> {
+        match self.law()?.acquisition {
+            AcquisitionLaw::Hrrr(file, _) => Some(file),
+            AcquisitionLaw::Aqm(_) => None,
         }
     }
 
@@ -1171,7 +1356,10 @@ impl BladeKey {
     }
 
     pub(crate) const fn is_vector_component(self) -> bool {
-        matches!(self.product.shape(), FieldShape::Vector)
+        matches!(
+            self.ingredient,
+            Ingredient::Eastward | Ingredient::Northward
+        )
     }
 
     const fn law(self) -> Option<IngredientLaw> {
@@ -1419,6 +1607,44 @@ impl FieldGrid {
     }
 
     pub fn forge_vector(eastward: &Self, northward: &Self) -> Result<Self> {
+        let (vector, speed) = Self::resolve_vector(eastward, northward)?;
+        Ok(Self {
+            values: speed.into(),
+            width: eastward.width,
+            height: eastward.height,
+            projection: eastward.projection,
+            vector_frame: None,
+            vector: Some(vector),
+        })
+    }
+
+    /// A scalar field with the wind through it: the scalar is the value, and
+    /// the wind rides along for barbs.
+    pub fn forge_scalar_with_wind(
+        scalar: &Self,
+        eastward: &Self,
+        northward: &Self,
+    ) -> Result<Self> {
+        if scalar.vector.is_some()
+            || scalar.width != eastward.width
+            || scalar.height != eastward.height
+            || scalar.projection != eastward.projection
+        {
+            bail!("scalar and wind do not share one grid law");
+        }
+        let (vector, _speed) = Self::resolve_vector(eastward, northward)?;
+        Ok(Self {
+            values: scalar.values.clone(),
+            width: scalar.width,
+            height: scalar.height,
+            projection: scalar.projection,
+            vector_frame: None,
+            vector: Some(vector),
+        })
+    }
+
+    /// The earth-relative components and the speed they make, point by point.
+    fn resolve_vector(eastward: &Self, northward: &Self) -> Result<(VectorGrid, Vec<f32>)> {
         if eastward.width != northward.width
             || eastward.height != northward.height
             || eastward.projection != northward.projection
@@ -1436,7 +1662,7 @@ impl FieldGrid {
         }
         let mut east = Vec::with_capacity(eastward.values.len());
         let mut north = Vec::with_capacity(northward.values.len());
-        let mut values = Vec::with_capacity(eastward.values.len());
+        let mut speed = Vec::with_capacity(eastward.values.len());
         let width = usize::try_from(eastward.width)?;
         for (slot, (&x, &y)) in eastward
             .values
@@ -1454,19 +1680,15 @@ impl FieldGrid {
             };
             east.push(vector[0]);
             north.push(vector[1]);
-            values.push(vector[0].hypot(vector[1]));
+            speed.push(vector[0].hypot(vector[1]));
         }
-        Ok(Self {
-            values: values.into(),
-            width: eastward.width,
-            height: eastward.height,
-            projection: eastward.projection,
-            vector_frame: None,
-            vector: Some(VectorGrid {
+        Ok((
+            VectorGrid {
                 eastward: east.into(),
                 northward: north.into(),
-            }),
-        })
+            },
+            speed,
+        ))
     }
 
     pub fn at(&self, i: u32, j: u32) -> Option<f32> {
